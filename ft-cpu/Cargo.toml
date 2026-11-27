@@ -1,0 +1,9 @@
+[package]
+name = "ft-cpu"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rayon.workspace = true
+half.workspace = true
+anyhow.workspace = true

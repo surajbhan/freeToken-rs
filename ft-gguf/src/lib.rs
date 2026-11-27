@@ -45,6 +45,19 @@ impl Value {
             _ => None,
         }
     }
+    pub fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Value::F32(v) => Some(v as f64),
+            Value::F64(v) => Some(v),
+            _ => self.as_u64().map(|v| v as f64),
+        }
+    }
+    pub fn as_arr(&self) -> Option<&[Value]> {
+        match self {
+            Value::Arr(v) => Some(v),
+            _ => None,
+        }
+    }
 }
 
 /// (elements per block, bytes per block) for the ggml tensor types we size.
@@ -193,6 +206,30 @@ impl Gguf {
         self.tensors
             .get(name)
             .with_context(|| format!("tensor {name} not found"))
+    }
+
+    /// `<arch>.<key>` metadata lookup as u64 (arch = general.architecture).
+    pub fn arch(&self) -> &str {
+        self.meta
+            .get("general.architecture")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    }
+    pub fn arch_u64(&self, key: &str) -> Option<u64> {
+        self.meta
+            .get(&format!("{}.{key}", self.arch()))
+            .and_then(Value::as_u64)
+    }
+    pub fn arch_f64(&self, key: &str) -> Option<f64> {
+        self.meta
+            .get(&format!("{}.{key}", self.arch()))
+            .and_then(Value::as_f64)
+    }
+
+    /// Advise the kernel about the whole mapping (e.g. MADV_WILLNEED to
+    /// prefetch, MADV_HUGEPAGE for fewer TLB misses on big weight scans).
+    pub fn advise_willneed(&self) {
+        let _ = self.mmap.advise(memmap2::Advice::WillNeed);
     }
 
     pub fn tensor_data(&self, name: &str) -> Result<&[u8]> {

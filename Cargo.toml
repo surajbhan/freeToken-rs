@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["ft-core", "ft-bench", "ft-cuda", "ft-gguf", "ft-model"]
+members = ["ft-core", "ft-bench", "ft-cuda", "ft-gguf", "ft-model", "ft-cpu", "ft-llm"]
 
 [workspace.dependencies]
 cudarc = { version = "0.19", features = ["cuda-12000"] }

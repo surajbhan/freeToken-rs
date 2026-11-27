@@ -1,0 +1,11 @@
+[package]
+name = "ft-llm"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ft-cpu = { path = "../ft-cpu" }
+ft-gguf = { path = "../ft-gguf" }
+rayon.workspace = true
+anyhow.workspace = true
+fancy-regex = "0.14"
