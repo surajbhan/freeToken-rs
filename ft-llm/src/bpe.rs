@@ -21,6 +21,8 @@ pub struct BpeTokenizer {
     byte_dec: HashMap<char, u8>,
     pre: Regex,
     cache: Mutex<HashMap<String, Vec<u32>>>,
+    /// emit a pre-token directly when it is itself a vocab entry
+    ignore_merges: bool,
     pub bos: Option<u32>,
     pub eos: u32,
     /// additional stop ids (e.g. <|im_end|>, <|endoftext|>)
@@ -49,6 +51,10 @@ fn byte_table() -> [char; 256] {
 
 fn pre_regex(pre: &str) -> &'static str {
     match pre {
+        // o200k family (gpt-4o, llama4, inkling2)
+        "gpt-4o" | "llama4" | "inkling2" | "kanana2" => {
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        }
         // qwen2 / qwen3 / qwen35 family
         "qwen2" | "qwen35" | "qwen3" => {
             r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -123,6 +129,7 @@ impl BpeTokenizer {
             eos,
             stops,
             pre: Regex::new(pre_regex(pre))?,
+            ignore_merges: matches!(pre, "inkling2" | "llama3" | "llama-bpe"),
             vocab,
             id_of,
             merges,
@@ -142,6 +149,13 @@ impl BpeTokenizer {
         if let Some(v) = self.cache.lock().unwrap().get(chunk) {
             out.extend_from_slice(v);
             return;
+        }
+        if self.ignore_merges {
+            let mapped: String = chunk.bytes().map(|b| self.byte_enc[b as usize]).collect();
+            if let Some(&id) = self.id_of.get(&mapped) {
+                out.push(id);
+                return;
+            }
         }
         let mut syms: Vec<u32> = chunk
             .bytes()

@@ -114,24 +114,24 @@ impl Sampler {
     }
 }
 
-/// CPU engine for GGUF `qwen35` models.
-pub struct CpuQwen35 {
-    pub m: ft_llm::qwen35::Qwen35,
+/// CPU engine for any `ft_llm::CpuModel` architecture.
+pub struct CpuEngine {
+    pub m: ft_llm::CpuModel,
     pub chunk: usize,
 }
 
-impl Engine for CpuQwen35 {
+impl Engine for CpuEngine {
     fn max_batch(&self) -> usize {
-        self.m.slots.len()
+        self.m.max_batch()
     }
     fn max_seq(&self) -> usize {
-        self.m.max_seq
+        self.m.max_seq()
     }
     fn max_chunk(&self) -> usize {
         self.chunk
     }
     fn reset_slot(&mut self, slot: usize) {
-        self.m.reset_slot(slot)
+        self.m.reset(slot)
     }
     fn step(&mut self, work: &mut [SeqWork]) -> Result<Vec<Option<u32>>> {
         let mut entries = Vec::new();
@@ -150,12 +150,11 @@ impl Engine for CpuQwen35 {
     }
     fn describe(&self) -> String {
         format!(
-            "cpu/qwen35 layers={} hidden={} isa={:?} threads={} weights={:.2}GB",
-            self.m.cfg.n_layer,
-            self.m.cfg.hidden,
+            "cpu/{} isa={:?} threads={} bytes/token={:.2}GB",
+            self.m.describe(),
             ft_cpu::isa(),
             rayon::current_num_threads(),
-            self.m.weight_bytes() as f64 / 1e9
+            self.m.step_bytes() as f64 / 1e9
         )
     }
 }

@@ -3,7 +3,7 @@
 //! the quantitative correctness gate for kernel / numerics changes.
 
 use ft_gguf::Gguf;
-use ft_llm::{bpe::BpeTokenizer, qwen35::Qwen35};
+use ft_llm::{bpe::BpeTokenizer, CpuModel};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -24,11 +24,11 @@ fn main() -> anyhow::Result<()> {
         // the second half of each (first half is context)
         let chunks: usize = arg("chunks", "4").parse()?;
         let all = tok.encode(&text);
-        let mut m = Qwen35::load(g.clone(), 1, ctx + 8)?;
+        let mut m = CpuModel::load(g.clone(), 1, ctx + 8)?;
         let (mut nll, mut cnt) = (0f64, 0usize);
         for c in 0..chunks.min(all.len() / ctx) {
             let toks = &all[c * ctx..(c + 1) * ctx];
-            m.reset_slot(0);
+            m.reset(0);
             let e: Vec<(usize, u32)> = toks.iter().map(|&t| (0, t)).collect();
             let want: Vec<bool> = (0..ctx).map(|i| i >= ctx / 2 && i + 1 < ctx).collect();
             let logits = m.forward(&e, &want)?;
@@ -45,7 +45,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let ids: Vec<u32> = tok.encode(&text).into_iter().take(n + 1).collect();
-    let mut m = Qwen35::load(g.clone(), 1, ids.len() + 8)?;
+    let mut m = CpuModel::load(g.clone(), 1, ids.len() + 8)?;
     let t0 = Instant::now();
     let (mut nll, mut cnt, mut hit) = (0f64, 0usize, 0usize);
     for (ci, c) in ids[..ids.len() - 1].chunks(chunk).enumerate() {

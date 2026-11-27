@@ -16,6 +16,30 @@ pub enum WType {
     Q4K,
     Q5K,
     Q6K,
+    /// 64-element blocks: 4 UE4M3 scales (one per 16) + 32 bytes of E2M1
+    Nvfp4,
+}
+
+/// E2M1 values doubled (ggml kvalues_fp4); the matching UE4M3 decode
+/// returns half the scale.
+pub const FP4_VALUES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// UE4M3 scale decode (× 0.5, ggml convention), table-driven.
+pub fn ue4m3(x: u8) -> f32 {
+    static T: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0f32; 256];
+        for (i, v) in t.iter_mut().enumerate() {
+            let x = i as u8;
+            if x == 0 || x == 0x7F {
+                continue;
+            }
+            let (e, m) = (((x >> 3) & 0xF) as i32, (x & 7) as f32);
+            let raw = if e == 0 { m * 2f32.powi(-9) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+            *v = raw * 0.5;
+        }
+        t
+    })[x as usize]
 }
 
 impl WType {
@@ -30,6 +54,7 @@ impl WType {
             12 => WType::Q4K,
             13 => WType::Q5K,
             14 => WType::Q6K,
+            40 => WType::Nvfp4,
             t => bail!("ft-cpu: unsupported ggml weight type {t}"),
         })
     }
@@ -44,6 +69,7 @@ impl WType {
             WType::Q4K => (256, 144),
             WType::Q5K => (256, 176),
             WType::Q6K => (256, 210),
+            WType::Nvfp4 => (64, 36),
         }
     }
     pub fn row_bytes(self, k: usize) -> usize {
@@ -150,6 +176,19 @@ pub fn dequant_row(t: WType, row: &[u8], out: &mut [f32]) {
                         }
                         y[j * 64 + l] = d * s1 as f32 * lo as f32 - dmin * m1 as f32;
                         y[j * 64 + 32 + l] = d * s2 as f32 * hi as f32 - dmin * m2 as f32;
+                    }
+                }
+            }
+        }
+        WType::Nvfp4 => {
+            for b in 0..k / 64 {
+                let blk = &row[b * 36..];
+                for s in 0..4 {
+                    let d = ue4m3(blk[s]);
+                    for j in 0..8 {
+                        let q = blk[4 + s * 8 + j];
+                        out[b * 64 + s * 16 + j] = d * FP4_VALUES[(q & 0xF) as usize] as f32;
+                        out[b * 64 + s * 16 + j + 8] = d * FP4_VALUES[(q >> 4) as usize] as f32;
                     }
                 }
             }

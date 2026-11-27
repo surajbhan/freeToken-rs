@@ -40,6 +40,13 @@ impl WMat {
     pub fn bytes(&self) -> usize {
         self.len
     }
+    /// Rows `r0..r0+n` as their own matrix (one expert of a 3-D expert
+    /// tensor, a head slice, ...).
+    pub fn rows_view(&self, r0: usize, n: usize) -> WMat {
+        assert!(r0 + n <= self.rows);
+        let rb = self.row_bytes();
+        WMat { t: self.t, k: self.k, rows: n, ptr: unsafe { self.ptr.add(r0 * rb) }, len: n * rb }
+    }
     /// Dequantize one row (e.g. an embedding lookup).
     pub fn row_f32(&self, r: usize, out: &mut [f32]) {
         let rb = self.row_bytes();

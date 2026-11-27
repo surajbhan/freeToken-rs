@@ -12,7 +12,7 @@
 //! Batched: each unpacked sub-block is reused across all N activations in
 //! registers, so a decode batch reads every weight byte once.
 
-use crate::quant::{rd_f16, scale_min_k4, QAct, WType};
+use crate::quant::{rd_f16, scale_min_k4, ue4m3, QAct, WType, FP4_VALUES};
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -113,6 +113,22 @@ fn sub_unpack_scalar(t: WType, row: &[u8], sb: usize, q: &mut [u8; 32]) -> ([f32
             let s0 = d * (blk[192 + h * 8 + 2 * g] as i8) as f32;
             let s1 = d * (blk[192 + h * 8 + 2 * g + 1] as i8) as f32;
             ([s0, s1], [-32.0 * s0, -32.0 * s1])
+        }
+        WType::Nvfp4 => {
+            // 32-group = two 16-element sub-blocks; levels = value + 12
+            let blk = &row[(sb / 2) * 36..];
+            let g = sb % 2;
+            let mut ws = [0f32; 2];
+            for h in 0..2 {
+                let s = 2 * g + h;
+                ws[h] = ue4m3(blk[s]);
+                for j in 0..8 {
+                    let b = blk[4 + s * 8 + j];
+                    q[h * 16 + j] = (FP4_VALUES[(b & 0xF) as usize] + 12) as u8;
+                    q[h * 16 + j + 8] = (FP4_VALUES[(b >> 4) as usize] + 12) as u8;
+                }
+            }
+            (ws, [-12.0 * ws[0], -12.0 * ws[1]])
         }
         _ => unreachable!(),
     }
@@ -330,6 +346,23 @@ macro_rules! isa_kernels {
                                         let sb = blk_i * 8 + h * 4 + g;
                                         step!(q, sb, s0, s1, -32.0 * s0, -32.0 * s1, xs, acc, corr, N);
                                     }
+                                }
+                            }
+                        }
+                        WType::Nvfp4 => {
+                            let lut = _mm256_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
+                                                       12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);
+                            for blk_i in 0..k / 64 {
+                                let p = row.add(blk_i * 36);
+                                for g in 0..2 {
+                                    let raw = _mm_loadu_si128(p.add(4 + 16 * g) as *const __m128i);
+                                    let lo = _mm_and_si128(raw, m4x);
+                                    let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m4x);
+                                    let codes = _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi));
+                                    let q = _mm256_shuffle_epi8(lut, codes);
+                                    let s0 = ue4m3(*p.add(2 * g));
+                                    let s1 = ue4m3(*p.add(2 * g + 1));
+                                    step!(q, blk_i * 2 + g, s0, s1, -12.0 * s0, -12.0 * s1, xs, acc, corr, N);
                                 }
                             }
                         }
@@ -553,6 +586,23 @@ pub mod k_vnni512 {
                                 );
                             }
                         }
+                    }
+                }
+                WType::Nvfp4 => {
+                    let lut = _mm256_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
+                                               12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);
+                    let m4x = _mm_set1_epi8(0x0F);
+                    let neg12 = _mm512_set1_ps(-12.0);
+                    for blk_i in 0..k / 64 {
+                        let p = row.add(blk_i * 36);
+                        let grp = |g: usize| {
+                            let raw = _mm_loadu_si128(p.add(4 + 16 * g) as *const __m128i);
+                            let lo = _mm_and_si128(raw, m4x);
+                            let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m4x);
+                            _mm256_shuffle_epi8(lut, _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi)))
+                        };
+                        let wsv = four(ue4m3(*p), ue4m3(*p.add(1)), ue4m3(*p.add(2)), ue4m3(*p.add(3)));
+                        pair!(join(grp(0), grp(1)), blk_i * 2, wsv, _mm512_mul_ps(neg12, wsv), xs, acc, N);
                     }
                 }
                 _ => unreachable!(),

@@ -2,7 +2,7 @@
 //! Greedy generation on CPU with prefill/decode timing.
 
 use ft_gguf::Gguf;
-use ft_llm::{bpe::BpeTokenizer, ops::argmax, qwen35::Qwen35};
+use ft_llm::{bpe::BpeTokenizer, ops::argmax, CpuModel};
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,13 +23,13 @@ fn main() -> anyhow::Result<()> {
     let t0 = Instant::now();
     let g = Arc::new(Gguf::open(&path)?);
     let tok = BpeTokenizer::from_gguf(&g)?;
-    let mut m = Qwen35::load(g.clone(), 1, 32768)?;
+    let mut m = CpuModel::load(g.clone(), 1, 32768)?;
     eprintln!(
-        "loaded {} in {:.2}s: {:?}\nweights/step {:.2} GB, isa {:?}, threads {}",
+        "loaded {} in {:.2}s: {}\nweights/step {:.2} GB, isa {:?}, threads {}",
         path,
         t0.elapsed().as_secs_f64(),
-        m.cfg,
-        m.weight_bytes() as f64 / 1e9,
+        m.describe(),
+        m.step_bytes() as f64 / 1e9,
         ft_cpu::isa(),
         rayon::current_num_threads()
     );
@@ -84,7 +84,7 @@ fn main() -> anyhow::Result<()> {
         out.len(),
         dt,
         out.len() as f64 / dt,
-        m.weight_bytes() as f64 * out.len() as f64 / dt / 1e9
+        m.step_bytes() as f64 * out.len() as f64 / dt / 1e9
     );
     Ok(())
 }

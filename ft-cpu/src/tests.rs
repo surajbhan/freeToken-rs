@@ -33,6 +33,11 @@ fn random_rows(t: WType, k: usize, rows: usize, seed: &mut u64) -> Vec<u8> {
                 put(&mut v, o + 2, 0.001 + rng(seed).abs() * 0.01);
             }
             WType::Q6K => put(&mut v, o + 208, 0.001 + rng(seed).abs() * 0.01),
+            WType::Nvfp4 => {
+                for s in 0..4 {
+                    v[o + s] = 0x30 + (rng(seed).abs() * 16.0) as u8; // UE4M3 ~0.06..0.25
+                }
+            }
             WType::F16 => {
                 for e in 0..bb / 2 {
                     put(&mut v, o + 2 * e, rng(seed));
@@ -71,7 +76,8 @@ fn check(t: WType, isa: Isa, k: usize, nb: usize) {
     }
 }
 
-const TYPES: [WType; 7] = [
+const TYPES: [WType; 8] = [
+    WType::Nvfp4,
     WType::Q4_0,
     WType::Q4_1,
     WType::Q8_0,

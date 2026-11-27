@@ -427,14 +427,14 @@ fn main() -> anyhow::Result<()> {
     let template = ChatTemplate::from_gguf(&g)?;
     let arch = g.arch().to_string();
     let (engine, codec): (Box<dyn engine::Engine>, Arc<dyn Codec>) = match arch.as_str() {
-        "qwen35" => {
+        "qwen35" | "inkling2" | "inkling2_loop" => {
             let tok = Arc::new(ft_llm::bpe::BpeTokenizer::from_gguf(&g)?);
-            let m = ft_llm::qwen35::Qwen35::load(g.clone(), batch, ctx)?;
-            (Box::new(engine::CpuQwen35 { m, chunk }), tok)
+            let m = ft_llm::CpuModel::load(g.clone(), batch, ctx)?;
+            (Box::new(engine::CpuEngine { m, chunk }), tok)
         }
         #[cfg(feature = "cuda")]
         "gemma4" => gpu::load_gemma4(g.clone(), batch)?,
-        a => anyhow::bail!("unsupported architecture {a:?} (this build supports: qwen35{})",
+        a => anyhow::bail!("unsupported architecture {a:?} (this build supports: {}{})", ft_llm::CpuModel::supported(),
             if cfg!(feature = "cuda") { ", gemma4" } else { "" }),
     };
     eprintln!("ft-serve: engine {}", engine.describe());
