@@ -618,30 +618,39 @@ pub fn rows_range(isa: Isa, t: WType, w: &[u8], rb: usize, r0: usize, r1: usize,
         }
         #[cfg(target_arch = "x86_64")]
         Isa::Avx2 | Isa::Avx512Vnni => {
-            // batch in register-resident groups (8 zmm / 4 ymm accumulators)
+            // batch in register-resident groups (8 zmm / 4 ymm accumulators);
+            // with more activations than one group, walk rows in L2-sized
+            // tiles and run every group over a tile while it is cache-hot,
+            // so weights stream from DRAM once per step, not once per group
             let group = if isa == Isa::Avx512Vnni { 8 } else { 4 };
-            let mut b0 = 0;
-            while b0 < xs.len() {
-                let n = (xs.len() - b0).min(group);
-                let xg = &xs[b0..b0 + n];
-                let og = &mut out[b0..b0 + n];
-                unsafe {
-                    match (isa, n) {
-                        (Isa::Avx2, 1) => k_avx2::rows::<1>(t, w, rb, r0, r1, xg, og),
-                        (Isa::Avx2, 2) => k_avx2::rows::<2>(t, w, rb, r0, r1, xg, og),
-                        (Isa::Avx2, 3) => k_avx2::rows::<3>(t, w, rb, r0, r1, xg, og),
-                        (Isa::Avx2, _) => k_avx2::rows::<4>(t, w, rb, r0, r1, xg, og),
-                        (_, 1) => k_vnni512::rows::<1>(t, w, rb, r0, r1, xg, og),
-                        (_, 2) => k_vnni512::rows::<2>(t, w, rb, r0, r1, xg, og),
-                        (_, 3) => k_vnni512::rows::<3>(t, w, rb, r0, r1, xg, og),
-                        (_, 4) => k_vnni512::rows::<4>(t, w, rb, r0, r1, xg, og),
-                        (_, 5) => k_vnni512::rows::<5>(t, w, rb, r0, r1, xg, og),
-                        (_, 6) => k_vnni512::rows::<6>(t, w, rb, r0, r1, xg, og),
-                        (_, 7) => k_vnni512::rows::<7>(t, w, rb, r0, r1, xg, og),
-                        (_, _) => k_vnni512::rows::<8>(t, w, rb, r0, r1, xg, og),
+            let tile = if xs.len() > group { (96 * 1024 / rb).max(1) } else { r1 - r0 };
+            let mut t0 = r0;
+            while t0 < r1 {
+                let t1 = (t0 + tile).min(r1);
+                let mut b0 = 0;
+                while b0 < xs.len() {
+                    let n = (xs.len() - b0).min(group);
+                    let xg = &xs[b0..b0 + n];
+                    let og = &mut out[b0..b0 + n];
+                    unsafe {
+                        match (isa, n) {
+                            (Isa::Avx2, 1) => k_avx2::rows::<1>(t, w, rb, t0, t1, xg, og),
+                            (Isa::Avx2, 2) => k_avx2::rows::<2>(t, w, rb, t0, t1, xg, og),
+                            (Isa::Avx2, 3) => k_avx2::rows::<3>(t, w, rb, t0, t1, xg, og),
+                            (Isa::Avx2, _) => k_avx2::rows::<4>(t, w, rb, t0, t1, xg, og),
+                            (_, 1) => k_vnni512::rows::<1>(t, w, rb, t0, t1, xg, og),
+                            (_, 2) => k_vnni512::rows::<2>(t, w, rb, t0, t1, xg, og),
+                            (_, 3) => k_vnni512::rows::<3>(t, w, rb, t0, t1, xg, og),
+                            (_, 4) => k_vnni512::rows::<4>(t, w, rb, t0, t1, xg, og),
+                            (_, 5) => k_vnni512::rows::<5>(t, w, rb, t0, t1, xg, og),
+                            (_, 6) => k_vnni512::rows::<6>(t, w, rb, t0, t1, xg, og),
+                            (_, 7) => k_vnni512::rows::<7>(t, w, rb, t0, t1, xg, og),
+                            (_, _) => k_vnni512::rows::<8>(t, w, rb, t0, t1, xg, og),
+                        }
                     }
+                    b0 += n;
                 }
-                b0 += n;
+                t0 = t1;
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
