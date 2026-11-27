@@ -175,13 +175,32 @@ struct LayerW {
     probs_b: Option<Vec<f32>>,
     gate_up: WMat,
     down: WMat,
+    /// NVFP4 second-level per-expert scales (absent for other formats)
+    gate_up_s: Option<Vec<f32>>,
+    down_s: Option<Vec<f32>>,
 }
 
 struct LoopW {
     msg_query: Vec<f32>,
     down: Vec<WMat>,
-    gain: Vec<WMat>,
-    forget: Vec<WMat>,
+    /// gain / forget up-projections, transposed to [rank][n_embd] f32: with
+    /// rank 64 an axpy form beats 2304 two-block dot rows
+    gain_t: Vec<Vec<f32>>,
+    forget_t: Vec<Vec<f32>>,
+}
+
+fn transpose_f32(w: &WMat) -> Vec<f32> {
+    // w: rows = n_embd, k = rank  ->  [rank][n_embd]
+    let (rows, k) = (w.rows, w.k);
+    let mut row = vec![0f32; k];
+    let mut t = vec![0f32; rows * k];
+    for r in 0..rows {
+        w.row_f32(r, &mut row);
+        for j in 0..k {
+            t[j * rows + r] = row[j];
+        }
+    }
+    t
 }
 
 pub struct SeqState {
@@ -203,6 +222,8 @@ pub struct Inkling2 {
     lm_head: WMat,
     layers: Vec<LayerW>,
     loops: Vec<LoopW>,
+    /// buffers backing load-time requantized matrices
+    _owned: Vec<Vec<u8>>,
     pub seqs: Vec<SeqState>,
     pub max_seq: usize,
 }
@@ -226,7 +247,30 @@ fn has(g: &Gguf, name: &str) -> bool {
     g.tensors.contains_key(name)
 }
 
+/// Section timers (µs): dense matmuls, expert matmuls, attention core,
+/// mix/control/conv/norm glue, whole forward.
+pub static PROF: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+fn padd(i: usize, t: std::time::Instant) {
+    PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn prof_report() -> String {
+    let g = |i: usize| PROF[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3;
+    let (a, b, c, t) = (g(0), g(1), g(2), g(4));
+    let d: Vec<String> = (5..16).map(|i| format!("{:.0}", g(i))).collect();
+    format!(
+        "dense-mm {a:.0}ms  expert-mm {b:.0}ms  attn-core {c:.0}ms  other {:.0}ms  total {t:.0}ms  [mix-in/ctl/norm-q/conv-kv/post/ffn-mix/route-act | ctl: gate-q/down/up/apply: {}]",
+        t - a - b - c,
+        d.join("/")
+    )
+}
+
 fn mm(w: &WMat, xs: &[&QAct], n_out: usize) -> Vec<Vec<f32>> {
+    let t = std::time::Instant::now();
+    let r = mm_raw(w, xs, n_out);
+    padd(0, t);
+    r
+}
+fn mm_raw(w: &WMat, xs: &[&QAct], n_out: usize) -> Vec<Vec<f32>> {
     let mut ys = vec![vec![0f32; n_out]; xs.len()];
     let mut yr: Vec<&mut [f32]> = ys.iter_mut().map(|v| v.as_mut_slice()).collect();
     matmul(w, xs, &mut yr);
@@ -357,20 +401,38 @@ impl Inkling2 {
                 probs_b: if has(&g, &p("exp_probs_b.bias")) { Some(vecf(&g, &p("exp_probs_b.bias"))?) } else { None },
                 gate_up: wmat(&g, &p("ffn_gate_up_exps.weight"))?,
                 down: wmat(&g, &p("ffn_down_exps.weight"))?,
+                gate_up_s: if has(&g, &p("ffn_gate_up_exps.scale")) { Some(vecf(&g, &p("ffn_gate_up_exps.scale"))?) } else { None },
+                down_s: if has(&g, &p("ffn_down_exps.scale")) { Some(vecf(&g, &p("ffn_down_exps.scale"))?) } else { None },
             });
         }
         let mut loops = Vec::new();
+        let mut owned: Vec<Vec<u8>> = Vec::new();
+        // loop controllers ship as F32 (~226 MB read per token); Q8_0 is
+        // near-lossless and 4x cheaper. FT_EXACT=1 keeps them F32.
+        let requant = std::env::var("FT_EXACT").as_deref() != Ok("1");
         if cfg.passes > 1 {
             for l in cfg.loop_start..cfg.loop_end {
                 let p = |s: &str| format!("blk.{l}.{s}");
-                let ctl = |kind: &str| -> Result<Vec<WMat>> {
-                    ["q", "k", "v", "ffn"].iter().map(|c| wmat(&g, &p(&format!("loop_{c}_ctrl_{kind}.weight")))).collect()
+                let mut ctl = |kind: &str| -> Result<Vec<WMat>> {
+                    ["q", "k", "v", "ffn"]
+                        .iter()
+                        .map(|c| {
+                            let w = wmat(&g, &p(&format!("loop_{c}_ctrl_{kind}.weight")))?;
+                            Ok(if requant && w.t.is_float() { w.to_q8_0(&mut owned) } else { w })
+                        })
+                        .collect()
+                };
+                let tr = |kind: &str| -> Result<Vec<Vec<f32>>> {
+                    ["q", "k", "v", "ffn"]
+                        .iter()
+                        .map(|c| Ok(transpose_f32(&wmat(&g, &p(&format!("loop_{c}_ctrl_{kind}.weight")))?)))
+                        .collect()
                 };
                 loops.push(LoopW {
                     msg_query: vecf(&g, &p("loop_msg_query.weight"))?,
                     down: ctl("down")?,
-                    gain: ctl("gain")?,
-                    forget: ctl("forget")?,
+                    gain_t: tr("gain")?,
+                    forget_t: tr("forget")?,
                 });
             }
         }
@@ -382,6 +444,7 @@ impl Inkling2 {
             lm_head: wmat(&g, "output.weight")?,
             layers,
             loops,
+            _owned: owned,
             seqs: Vec::new(),
             max_seq,
             cfg,
@@ -429,6 +492,7 @@ impl Inkling2 {
     /// One step over `entries` = (seq, token); same-seq entries must be
     /// consecutive positions. Returns logits (unpadded vocab) for `want`.
     pub fn forward(&mut self, entries: &[(usize, u32)], want: &[bool]) -> Result<Vec<Vec<f32>>> {
+        let t_fwd = std::time::Instant::now();
         let c = self.cfg.clone();
         let n = entries.len();
         let e = c.hidden;
@@ -510,14 +574,16 @@ impl Inkling2 {
             l.truncate(c.vocab);
             if c.softcap > 0.0 {
                 let cap = c.softcap;
-                l.iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
+                l.iter_mut().for_each(|v| *v = cap * tanh_fast(*v / cap));
             }
         }
+        padd(4, t_fwd);
         Ok(logits)
     }
 
     /// controller: (1 - forget)·cur + gain·message, gated on both
     fn control(&self, lw: &LoopW, j: usize, xs: &mut [Vec<f32>], msgs: &[&Vec<f32>]) {
+        let ts = std::time::Instant::now();
         let gates: Vec<QAct> = xs
             .par_iter()
             .zip(msgs.par_iter())
@@ -529,19 +595,31 @@ impl Inkling2 {
             .collect();
         let gr: Vec<&QAct> = gates.iter().collect();
         let rank = lw.down[j].rows;
+        padd(12, ts);
+        let ts = std::time::Instant::now();
         let d = mm(&lw.down[j], &gr, rank);
-        let dq = quant_all(&d);
-        let dr: Vec<&QAct> = dq.iter().collect();
+        padd(13, ts);
+        let ts = std::time::Instant::now();
         let e = xs[0].len();
-        let gain = mm(&lw.gain[j], &dr, e);
-        let forget = mm(&lw.forget[j], &dr, e);
+        let up = |wt: &[f32], d: &[f32]| {
+            let mut o = vec![0f32; e];
+            for (r, &dr) in d.iter().enumerate() {
+                o.iter_mut().zip(&wt[r * e..(r + 1) * e]).for_each(|(a, b)| *a += dr * b);
+            }
+            o
+        };
+        let gain: Vec<Vec<f32>> = d.iter().map(|di| up(&lw.gain_t[j], di)).collect();
+        let forget: Vec<Vec<f32>> = d.iter().map(|di| up(&lw.forget_t[j], di)).collect();
+        padd(14, ts);
+        let ts = std::time::Instant::now();
         xs.par_iter_mut().enumerate().for_each(|(i, x)| {
             for k in 0..e {
-                let f = forget[i][k].tanh();
-                let g = gain[i][k].tanh();
+                let f = tanh_fast(forget[i][k]);
+                let g = tanh_fast(gain[i][k]);
                 x[k] = x[k] - f * x[k] + g * msgs[i][k];
             }
         });
+        padd(15, ts);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -568,6 +646,7 @@ impl Inkling2 {
         let swa = w.swa;
 
         // ---- attention inputs
+        let ts = std::time::Instant::now();
         let mut inputs: [Vec<Vec<f32>>; 3] = [cur.clone(), Vec::new(), Vec::new()];
         if let Some(q) = &w.attn_res_query {
             let mixed: Vec<Vec<Vec<f32>>> = (0..n).into_par_iter().map(|i| mix(&blocks[i], &cur[i], q, e)).collect();
@@ -578,6 +657,8 @@ impl Inkling2 {
             inputs[1] = cur.clone();
             inputs[2] = cur.clone();
         }
+        padd(5, ts);
+        let ts = std::time::Instant::now();
         if let Some(msgs) = messages {
             let lw = &self.loops[ip - c.loop_start];
             for j in 0..3 {
@@ -587,6 +668,8 @@ impl Inkling2 {
                 inputs[j] = x;
             }
         }
+        padd(6, ts);
+        let ts = std::time::Instant::now();
         let norm_all = |xs: &mut Vec<Vec<f32>>, wn: &[f32]| xs.par_iter_mut().for_each(|x| rmsnorm_inplace(x, Some(wn), c.eps));
         let shared = swa && messages.is_none();
         if swa {
@@ -615,6 +698,7 @@ impl Inkling2 {
             q2 = quant_all(&inputs[2]);
             (q1.iter().collect(), q2.iter().collect())
         };
+        padd(7, ts);
         let mut qv = mm(&w.wq, &r0, nh * hd);
         let gate = mm(&w.wgate, &r0, nh * hd);
         let mut rv = mm(&w.rel, &r0, nr * nh);
@@ -626,8 +710,11 @@ impl Inkling2 {
 
         // ---- per entry, in order: convs, clips, KV append, attention
         let mut attn_out = vec![vec![0f32; nh * hd]; n];
+        let t_att = std::time::Instant::now();
         let extent = if swa { c.swa } else { c.rel_extent };
+        let mut t_convkv = std::time::Duration::ZERO;
         for i in 0..n {
+            let tc = std::time::Instant::now();
             let p = pos[i];
             let st = &mut self.seqs[entries[i].0];
             let cs = &mut st.conv[slot];
@@ -650,6 +737,7 @@ impl Inkling2 {
             kc.extend_from_slice(&k);
             vc.extend_from_slice(&v);
             let (kc, vc) = (&*kc, &*vc);
+            t_convkv += tc.elapsed();
             let t0 = if swa { (p + 1).saturating_sub(c.swa) } else { 0 };
             let scale = 1.0 / (hd as f32).sqrt();
             let (qi, ri, si, gi) = (&qv[i], &rv[i], &sinks[i], &gate[i]);
@@ -672,7 +760,7 @@ impl Inkling2 {
                 }
                 let mut sum = (-mx).exp();
                 for s in lg.iter_mut() {
-                    *s = (*s - mx).exp();
+                    *s = exp_fast(*s - mx);
                     sum += *s;
                 }
                 o.fill(0.0);
@@ -682,12 +770,16 @@ impl Inkling2 {
                     o.iter_mut().zip(vr).for_each(|(x, y)| *x += a * y);
                 }
                 let g = &gi[h * hd..(h + 1) * hd];
-                o.iter_mut().zip(g).for_each(|(x, y)| *x *= sigmoid(*y));
+                o.iter_mut().zip(g).for_each(|(x, y)| *x *= sigmoid_fast(*y));
             });
         }
+        padd(2, t_att);
+        PROF[8].fetch_add(t_convkv.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        PROF[2].fetch_sub(t_convkv.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         let aq = quant_all(&attn_out);
         let ar: Vec<&QAct> = aq.iter().collect();
         let o = mm(&w.wo, &ar, e);
+        let ts = std::time::Instant::now();
         let mut new_cur: Vec<Vec<f32>> = Vec::with_capacity(n);
         for i in 0..n {
             let cs = &mut self.seqs[entries[i].0].conv[slot];
@@ -704,6 +796,8 @@ impl Inkling2 {
             }
         }
         let ffn_inp = new_cur;
+        padd(9, ts);
+        let ts = std::time::Instant::now();
 
         // ---- MoE
         let mut h: Vec<Vec<f32>> = (0..n)
@@ -718,7 +812,9 @@ impl Inkling2 {
         h.par_iter_mut().for_each(|x| rmsnorm_inplace(x, Some(&w.ffn_norm), c.eps));
         let hq = quant_all(&h);
         let hr: Vec<&QAct> = hq.iter().collect();
+        padd(10, ts);
         let logits = mm(&w.gate_inp, &hr, c.n_expert);
+        let ts = std::time::Instant::now();
         // routing: sigmoid probs, biased selection, normalized weights
         let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); c.n_expert];
         for i in 0..n {
@@ -732,36 +828,56 @@ impl Inkling2 {
                 by_expert[j].push((i, probs[j] / sum * c.w_scale));
             }
         }
+        padd(11, ts);
         let mut moe = vec![vec![0f32; e]; n];
         let ff = c.n_ff;
-        for (ex, toks) in by_expert.iter().enumerate() {
-            if toks.is_empty() {
-                continue;
-            }
-            let xs: Vec<&QAct> = toks.iter().map(|&(i, _)| &hq[i]).collect();
-            let gu = mm(&w.gate_up.rows_view(ex * 2 * ff, 2 * ff), &xs, 2 * ff);
-            let acts: Vec<QAct> = gu
-                .par_iter()
-                .map(|v| {
-                    let (g, u) = v.split_at(ff);
-                    let a: Vec<f32> = g
-                        .iter()
-                        .zip(u)
-                        .map(|(&g, &u)| {
-                            let act = c.situ_beta * (g / c.situ_beta).tanh() * sigmoid(g);
-                            let up = if c.situ_lb > 0.0 { c.situ_lb * (u / c.situ_lb).tanh() } else { u };
-                            act * up
-                        })
-                        .collect();
-                    QAct::quantize(&a)
-                })
-                .collect();
-            let ar: Vec<&QAct> = acts.iter().collect();
-            let y = mm(&w.down.rows_view(ex * e, e), &ar, e);
-            for (k, &(i, wt)) in toks.iter().enumerate() {
-                moe[i].iter_mut().zip(&y[k]).for_each(|(a, b)| *a += wt * b);
+        let te = std::time::Instant::now();
+        let active: Vec<usize> = (0..c.n_expert).filter(|&x| !by_expert[x].is_empty()).collect();
+        // all selected experts' gate_up in one parallel region
+        let jobs: Vec<(WMat, Vec<&QAct>)> = active
+            .iter()
+            .map(|&ex| (w.gate_up.rows_view(ex * 2 * ff, 2 * ff), by_expert[ex].iter().map(|&(i, _)| &hq[i]).collect()))
+            .collect();
+        let mut gus: Vec<Vec<Vec<f32>>> = vec![Vec::new(); active.len()];
+        ft_cpu::matmul_multi(&jobs, &mut gus);
+        let acts: Vec<Vec<QAct>> = gus
+            .par_iter()
+            .zip(&active)
+            .map(|(rows, &ex)| {
+                let gs = w.gate_up_s.as_ref().map_or(1.0, |s| s[ex]);
+                rows.iter()
+                    .map(|v| {
+                        let (g, u) = v.split_at(ff);
+                        let a: Vec<f32> = g
+                            .iter()
+                            .zip(u)
+                            .map(|(&g, &u)| {
+                                let (g, u) = (g * gs, u * gs);
+                                let act = c.situ_beta * tanh_fast(g / c.situ_beta) * sigmoid_fast(g);
+                                let up = if c.situ_lb > 0.0 { c.situ_lb * tanh_fast(u / c.situ_lb) } else { u };
+                                act * up
+                            })
+                            .collect();
+                        QAct::quantize(&a)
+                    })
+                    .collect()
+            })
+            .collect();
+        let jobs: Vec<(WMat, Vec<&QAct>)> = active
+            .iter()
+            .zip(&acts)
+            .map(|(&ex, a)| (w.down.rows_view(ex * e, e), a.iter().collect()))
+            .collect();
+        let mut ys: Vec<Vec<Vec<f32>>> = vec![Vec::new(); active.len()];
+        ft_cpu::matmul_multi(&jobs, &mut ys);
+        for (ai, &ex) in active.iter().enumerate() {
+            let ds = w.down_s.as_ref().map_or(1.0, |s| s[ex]);
+            for (k, &(i, wt)) in by_expert[ex].iter().enumerate() {
+                let wt = wt * ds;
+                moe[i].iter_mut().zip(&ys[ai][k]).for_each(|(a, b)| *a += wt * b);
             }
         }
+        padd(1, te);
         for i in 0..n {
             let cs = &mut self.seqs[entries[i].0].conv[slot];
             let mut out = convolve(&moe[i], &w.ffn_post_conv, None, cs, 2 * kvd + e, cch, nconv);

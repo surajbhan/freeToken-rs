@@ -27,7 +27,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chat::{parse_tool_calls, ChatTemplate, Codec, Piece, ThinkSplitter};
+use chat::{ChatTemplate, Codec, InklingParser, OutParser, Piece, ThinkToolParser, ToolCall};
 use engine::SamplingParams;
 use futures::stream::Stream;
 use scheduler::{Event, Job, Metrics};
@@ -50,6 +50,8 @@ struct App {
     jobs: std::sync::Mutex<mpsc::Sender<Job>>,
     codec: Arc<dyn Codec>,
     template: ChatTemplate,
+    /// Inkling block output format (else <think> + <tool_call> tags)
+    inkling: bool,
     model: String,
     metrics: Arc<Metrics>,
     think_default: bool,
@@ -122,23 +124,33 @@ async fn chat_completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -
     };
     let messages = chat::normalize_messages(messages);
     let tools = req.get("tools").filter(|t| t.as_array().map_or(false, |a| !a.is_empty()));
-    let think = req
+    let think_kw = req
         .get("chat_template_kwargs")
         .and_then(|k| k.get("enable_thinking"))
-        .and_then(Value::as_bool)
-        .or_else(|| req.get("reasoning_effort").and_then(Value::as_str).map(|e| e != "none"))
+        .and_then(Value::as_bool);
+    let effort_req = req.get("reasoning_effort").cloned();
+    let think = think_kw
+        .or_else(|| effort_req.as_ref().and_then(Value::as_str).map(|e| e != "none"))
         .unwrap_or(app.think_default);
-    let prompt_text = match app.template.render(&messages, tools, think, app.codec.as_ref()) {
+    // templates with an effort knob (Inkling): explicit effort wins, else
+    // map the thinking switch onto it
+    let effort = effort_req.or_else(|| if think { None } else { Some(json!("none")) });
+    let prompt_text = match app.template.render(&messages, tools, think, effort.as_ref(), app.codec.as_ref()) {
         Ok(t) => t,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("chat template: {e:#}")),
     };
     // reasoning is open at generation start if the prompt ends inside <think>
     let opened = prompt_text.trim_end().ends_with("<think>");
+    let has_tools = tools.is_some();
+    let parser: Box<dyn OutParser> = if app.inkling {
+        Box::new(InklingParser::new())
+    } else {
+        Box::new(ThinkToolParser::new(opened, has_tools))
+    };
     let prompt = app.codec.encode(&prompt_text);
     let mut rx = app.submit(prompt, &req);
     let id = format!("chatcmpl-{:x}", now() ^ (rand_u64() << 20));
     let model = app.model.clone();
-    let has_tools = tools.is_some();
 
     if req.get("stream").and_then(Value::as_bool).unwrap_or(false) {
         let include_usage = req
@@ -146,14 +158,15 @@ async fn chat_completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -
             .and_then(|o| o.get("include_usage"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        return Sse::new(chat_stream(rx, id, model, opened, has_tools, include_usage)).into_response();
+        return Sse::new(chat_stream(rx, id, model, parser, include_usage)).into_response();
     }
 
-    let mut text = String::new();
+    let mut parser = parser;
+    let mut pieces = vec![];
     let (mut reason, mut pt, mut ct) = ("stop", 0, 0);
     while let Some(ev) = rx.recv().await {
         match ev {
-            Event::Text(t) => text.push_str(&t),
+            Event::Text(t) => parser.push(&t, &mut pieces),
             Event::Done { reason: r, prompt_tokens, completion_tokens } => {
                 reason = r;
                 pt = prompt_tokens;
@@ -163,34 +176,32 @@ async fn chat_completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -
             Event::Error(e) => return err(StatusCode::BAD_REQUEST, e),
         }
     }
-    let mut split = ThinkSplitter::new(opened);
-    let mut pieces = vec![];
-    split.push(&text, &mut pieces);
-    split.finish(&mut pieces);
-    let (mut reasoning, mut content) = (String::new(), String::new());
+    parser.finish(&mut pieces);
+    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::<ToolCall>::new());
     for p in pieces {
         match p {
             Piece::Reasoning(s) => reasoning += &s,
             Piece::Content(s) => content += &s,
+            Piece::Tool(t) => calls.push(t),
         }
     }
-    let mut message = json!({"role": "assistant", "content": content.trim()});
+    let content = content.trim();
+    let mut message = json!({"role": "assistant", "content": content});
     if !reasoning.trim().is_empty() {
         message["reasoning_content"] = json!(reasoning.trim());
     }
     let mut finish = reason;
-    if has_tools {
-        let (c, calls) = parse_tool_calls(&content);
-        if !calls.is_empty() {
-            message["content"] = if c.is_empty() { Value::Null } else { json!(c) };
-            message["tool_calls"] = json!(calls
-                .iter()
-                .enumerate()
-                .map(|(i, tc)| json!({"id": format!("call_{i}_{:x}", rand_u64()), "type": "function",
-                    "function": {"name": tc.name, "arguments": tc.arguments}}))
-                .collect::<Vec<_>>());
-            finish = "tool_calls";
+    if !calls.is_empty() {
+        if content.is_empty() {
+            message["content"] = Value::Null;
         }
+        message["tool_calls"] = json!(calls
+            .iter()
+            .enumerate()
+            .map(|(i, tc)| json!({"id": format!("call_{i}_{:x}", rand_u64()), "type": "function",
+                "function": {"name": tc.name, "arguments": tc.arguments}}))
+            .collect::<Vec<_>>());
+        finish = "tool_calls";
     }
     Json(json!({
         "id": id, "object": "chat.completion", "created": now(), "model": model,
@@ -216,26 +227,18 @@ fn chat_stream(
     rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
     id: String,
     model: String,
-    opened: bool,
-    has_tools: bool,
+    parser: Box<dyn OutParser>,
     include_usage: bool,
 ) -> impl Stream<Item = Result<SseEvent, std::convert::Infallible>> {
     struct St {
         rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
-        split: ThinkSplitter,
+        parser: Box<dyn OutParser>,
         queue: std::collections::VecDeque<SseEvent>,
         started: bool,
         done: bool,
-        tool_buf: Option<String>,
+        n_tools: usize,
     }
-    let st = St {
-        rx,
-        split: ThinkSplitter::new(opened),
-        queue: Default::default(),
-        started: false,
-        done: false,
-        tool_buf: None,
-    };
+    let st = St { rx, parser, queue: Default::default(), started: false, done: false, n_tools: 0 };
     futures::stream::unfold(st, move |mut st| {
         let (id, model) = (id.clone(), model.clone());
         async move {
@@ -252,44 +255,12 @@ fn chat_stream(
                     continue;
                 }
                 let mut pieces = vec![];
+                let mut end: Option<(&'static str, usize, usize)> = None;
                 match st.rx.recv().await {
-                    Some(Event::Text(t)) => st.split.push(&t, &mut pieces),
+                    Some(Event::Text(t)) => st.parser.push(&t, &mut pieces),
                     Some(Event::Done { reason, prompt_tokens, completion_tokens }) => {
-                        st.split.finish(&mut pieces);
-                        let mut finish = reason;
-                        let mut tail = vec![];
-                        Self_emit(&mut st.tool_buf, has_tools, pieces, &mut tail);
-                        for d in tail {
-                            st.queue.push_back(chunk(&id, &model, d, None));
-                        }
-                        if let Some(buf) = st.tool_buf.take() {
-                            let (c, calls) = parse_tool_calls(&buf);
-                            if !c.is_empty() {
-                                st.queue.push_back(chunk(&id, &model, json!({"content": c}), None));
-                            }
-                            if !calls.is_empty() {
-                                finish = "tool_calls";
-                                let tcs: Vec<Value> = calls
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, tc)| json!({"index": i, "id": format!("call_{i}_{:x}", rand_u64()), "type": "function",
-                                        "function": {"name": tc.name, "arguments": tc.arguments}}))
-                                    .collect();
-                                st.queue.push_back(chunk(&id, &model, json!({"tool_calls": tcs}), None));
-                            }
-                        }
-                        st.queue.push_back(chunk(&id, &model, json!({}), Some(finish)));
-                        if include_usage {
-                            st.queue.push_back(SseEvent::default().data(
-                                json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": model,
-                                       "choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                                       "total_tokens": prompt_tokens + completion_tokens}})
-                                .to_string(),
-                            ));
-                        }
-                        st.queue.push_back(SseEvent::default().data("[DONE]"));
-                        st.done = true;
-                        continue;
+                        st.parser.finish(&mut pieces);
+                        end = Some((reason, prompt_tokens, completion_tokens));
                     }
                     Some(Event::Error(e)) => {
                         st.queue.push_back(SseEvent::default().data(json!({"error": {"message": e}}).to_string()));
@@ -299,38 +270,35 @@ fn chat_stream(
                     }
                     None => return None,
                 }
-                let mut deltas = vec![];
-                Self_emit(&mut st.tool_buf, has_tools, pieces, &mut deltas);
-                for d in deltas {
+                for p in pieces {
+                    let d = match p {
+                        Piece::Reasoning(s) => json!({"reasoning_content": s}),
+                        Piece::Content(s) => json!({"content": s}),
+                        Piece::Tool(tc) => {
+                            let i = st.n_tools;
+                            st.n_tools += 1;
+                            json!({"tool_calls": [{"index": i, "id": format!("call_{i}_{:x}", rand_u64()), "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments}}]})
+                        }
+                    };
                     st.queue.push_back(chunk(&id, &model, d, None));
+                }
+                if let Some((reason, pt, ct)) = end {
+                    let finish = if st.n_tools > 0 { "tool_calls" } else { reason };
+                    st.queue.push_back(chunk(&id, &model, json!({}), Some(finish)));
+                    if include_usage {
+                        st.queue.push_back(SseEvent::default().data(
+                            json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": model,
+                                   "choices": [], "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}})
+                            .to_string(),
+                        ));
+                    }
+                    st.queue.push_back(SseEvent::default().data("[DONE]"));
+                    st.done = true;
                 }
             }
         }
     })
-}
-
-/// Route split pieces to deltas; once a `<tool_call>` appears in content,
-/// buffer the rest for parsing at the end.
-#[allow(non_snake_case)]
-fn Self_emit(tool_buf: &mut Option<String>, has_tools: bool, pieces: Vec<Piece>, out: &mut Vec<Value>) {
-    for p in pieces {
-        match p {
-            Piece::Reasoning(s) => out.push(json!({"reasoning_content": s})),
-            Piece::Content(s) => {
-                if let Some(b) = tool_buf.as_mut() {
-                    b.push_str(&s);
-                } else if has_tools && s.contains("<tool_call>") {
-                    let i = s.find("<tool_call>").unwrap();
-                    if i > 0 {
-                        out.push(json!({"content": &s[..i]}));
-                    }
-                    *tool_buf = Some(s[i..].to_string());
-                } else {
-                    out.push(json!({"content": s}));
-                }
-            }
-        }
-    }
 }
 
 async fn completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Response {
@@ -408,7 +376,18 @@ async fn metrics_handler(State(app): State<Arc<App>>) -> String {
     app.metrics.prometheus(&app.model)
 }
 
+fn template_src_is_inkling(g: &ft_gguf::Gguf) -> bool {
+    g.meta
+        .get("tokenizer.chat_template")
+        .and_then(ft_gguf::Value::as_str)
+        .map_or(false, |t| t.contains("<|message_user|>") && t.contains("<|content_text|>"))
+}
+
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+        anyhow::bail!("this build requires an x86-64-v3 CPU (AVX2 + FMA; Intel Haswell / AMD Excavator or newer)");
+    }
     let path = opt("model").ok_or_else(|| anyhow::anyhow!("model=<path.gguf> (or FT_MODEL) required"))?;
     if let Some(t) = opt("threads").and_then(|s| s.parse::<usize>().ok()) {
         rayon::ThreadPoolBuilder::new().num_threads(t).build_global()?;
@@ -450,6 +429,7 @@ fn main() -> anyhow::Result<()> {
     let app = Arc::new(App {
         jobs: std::sync::Mutex::new(jtx),
         codec,
+        inkling: template_src_is_inkling(&g),
         template,
         model: name.clone(),
         metrics,

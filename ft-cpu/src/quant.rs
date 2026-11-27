@@ -286,3 +286,16 @@ impl QAct {
         }
     }
 }
+
+/// Quantize a row to Q8_0 blocks (ggml layout) — for requantizing small
+/// F32 matrices at load time.
+pub fn quantize_q8_0(x: &[f32], out: &mut Vec<u8>) {
+    assert_eq!(x.len() % 32, 0);
+    for b in x.chunks(32) {
+        let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&f16::from_f32(d).to_le_bytes());
+        out.extend(b.iter().map(|v| ((v * id).round() as i8) as u8));
+    }
+}

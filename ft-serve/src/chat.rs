@@ -51,6 +51,7 @@ impl ChatTemplate {
         Self::from_source(src)
     }
     pub fn from_source(src: String) -> Result<Self> {
+        let src = strip_generation_tags(&src);
         let mut env = minijinja::Environment::new();
         minijinja_contrib::add_to_environment(&mut env);
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
@@ -59,12 +60,20 @@ impl ChatTemplate {
             let _ = fmt;
             "2026-11-27".to_string()
         });
+        env.add_filter("tojson", py_tojson);
         env.add_template_owned("chat", src)?;
         Ok(Self { env })
     }
-    pub fn render(&self, messages: &Json, tools: Option<&Json>, enable_thinking: bool, codec: &dyn Codec) -> Result<String> {
+    pub fn render(
+        &self,
+        messages: &Json,
+        tools: Option<&Json>,
+        enable_thinking: bool,
+        reasoning_effort: Option<&Json>,
+        codec: &dyn Codec,
+    ) -> Result<String> {
         let t = self.env.get_template("chat")?;
-        let ctx = json!({
+        let mut ctx = json!({
             "messages": messages,
             "tools": tools,
             "add_generation_prompt": true,
@@ -72,8 +81,92 @@ impl ChatTemplate {
             "bos_token": codec.bos_text(),
             "eos_token": codec.eos_text(),
         });
+        if let Some(e) = reasoning_effort {
+            ctx["reasoning_effort"] = e.clone();
+        }
         Ok(t.render(minijinja::Value::from_serialize(&ctx))?)
     }
+}
+
+/// HF `{% generation %}` / `{% endgeneration %}` only mark assistant spans
+/// for training masks; they render their body unchanged.
+fn strip_generation_tags(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(i) = rest.find("{%") {
+        let Some(j) = rest[i..].find("%}") else { break };
+        let inner = rest[i + 2..i + j].trim_matches(|c: char| c == '-' || c.is_whitespace());
+        out.push_str(&rest[..i]);
+        if inner != "generation" && inner != "endgeneration" {
+            out.push_str(&rest[i..i + j + 2]);
+        }
+        rest = &rest[i + j + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Python/HF-compatible `tojson`: honours `sort_keys`, `separators` and
+/// `indent` keyword arguments (minijinja's builtin only knows `indent`).
+fn py_tojson(v: minijinja::Value, kwargs: minijinja::value::Kwargs) -> std::result::Result<minijinja::Value, minijinja::Error> {
+    let sort: bool = kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+    let seps: Option<Vec<String>> = kwargs.get("separators")?;
+    let indent: Option<usize> = kwargs.get("indent")?;
+    kwargs.assert_all_used()?;
+    let j: Json = serde_json::to_value(&v).map_err(|e| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string()))?;
+    let (item, key) = match &seps {
+        Some(s) if s.len() == 2 => (s[0].clone(), s[1].clone()),
+        _ if indent.is_some() => (",".to_string(), ": ".to_string()),
+        _ => (", ".to_string(), ": ".to_string()),
+    };
+    fn w(j: &Json, sort: bool, item: &str, key: &str, indent: Option<usize>, depth: usize, out: &mut String) {
+        let nl = |out: &mut String, d: usize| {
+            if let Some(n) = indent {
+                out.push('\n');
+                out.push_str(&" ".repeat(n * d));
+            }
+        };
+        match j {
+            Json::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(item);
+                    }
+                    nl(out, depth + 1);
+                    w(x, sort, item, key, indent, depth + 1, out);
+                }
+                if !a.is_empty() {
+                    nl(out, depth);
+                }
+                out.push(']');
+            }
+            Json::Object(m) => {
+                out.push('{');
+                let mut ks: Vec<&String> = m.keys().collect();
+                if sort {
+                    ks.sort();
+                }
+                for (i, k) in ks.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(item);
+                    }
+                    nl(out, depth + 1);
+                    out.push_str(&Json::String((*k).clone()).to_string());
+                    out.push_str(key);
+                    w(&m[*k], sort, item, key, indent, depth + 1, out);
+                }
+                if !m.is_empty() {
+                    nl(out, depth);
+                }
+                out.push('}');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut s = String::new();
+    w(&j, sort, &item, &key, indent, 0, &mut s);
+    Ok(minijinja::Value::from_safe_string(s))
 }
 
 /// Normalize OpenAI message content (string or array of parts) to plain
@@ -170,6 +263,175 @@ pub struct ThinkSplitter {
 pub enum Piece {
     Reasoning(String),
     Content(String),
+    Tool(ToolCall),
+}
+
+/// Streaming parser from raw generated text to reasoning / content /
+/// tool-call pieces; one implementation per chat format family.
+pub trait OutParser: Send {
+    fn push(&mut self, s: &str, out: &mut Vec<Piece>);
+    fn finish(&mut self, out: &mut Vec<Piece>);
+}
+
+/// `<think>…</think>` reasoning + `<tool_call>` blocks in content (Qwen,
+/// Hermes-style models).
+pub struct ThinkToolParser {
+    split: ThinkSplitter,
+    tools: bool,
+    tool_buf: Option<String>,
+}
+
+impl ThinkToolParser {
+    pub fn new(opened: bool, tools: bool) -> Self {
+        Self { split: ThinkSplitter::new(opened), tools, tool_buf: None }
+    }
+    fn route(&mut self, pieces: Vec<Piece>, out: &mut Vec<Piece>) {
+        for p in pieces {
+            match p {
+                Piece::Content(s) => {
+                    if let Some(b) = self.tool_buf.as_mut() {
+                        b.push_str(&s);
+                    } else if self.tools && s.contains("<tool_call>") {
+                        let i = s.find("<tool_call>").unwrap();
+                        if i > 0 {
+                            out.push(Piece::Content(s[..i].to_string()));
+                        }
+                        self.tool_buf = Some(s[i..].to_string());
+                    } else {
+                        out.push(Piece::Content(s));
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+    }
+}
+
+impl OutParser for ThinkToolParser {
+    fn push(&mut self, s: &str, out: &mut Vec<Piece>) {
+        let mut p = vec![];
+        self.split.push(s, &mut p);
+        self.route(p, out);
+    }
+    fn finish(&mut self, out: &mut Vec<Piece>) {
+        let mut p = vec![];
+        self.split.finish(&mut p);
+        self.route(p, out);
+        if let Some(buf) = self.tool_buf.take() {
+            let (c, calls) = parse_tool_calls(&buf);
+            if !c.is_empty() {
+                out.push(Piece::Content(c));
+            }
+            out.extend(calls.into_iter().map(Piece::Tool));
+        }
+    }
+}
+
+/// Inkling block format: `<|message_model|>[NAME]<|content_KIND|>…<|end_message|>`
+/// with KIND = thinking | text | invoke_tool_json.
+pub struct InklingParser {
+    buf: String,
+    state: InkState,
+    name: String,
+    tool: String,
+}
+
+#[derive(PartialEq)]
+enum InkState {
+    Idle,
+    Header,
+    Thinking,
+    Text,
+    Tool,
+}
+
+impl InklingParser {
+    pub fn new() -> Self {
+        Self { buf: String::new(), state: InkState::Idle, name: String::new(), tool: String::new() }
+    }
+    fn text(&mut self, s: &str, out: &mut Vec<Piece>) {
+        if s.is_empty() {
+            return;
+        }
+        match self.state {
+            InkState::Thinking => out.push(Piece::Reasoning(s.to_string())),
+            InkState::Text | InkState::Idle => out.push(Piece::Content(s.to_string())),
+            InkState::Header => self.name.push_str(s),
+            InkState::Tool => self.tool.push_str(s),
+        }
+    }
+    fn marker(&mut self, m: &str, out: &mut Vec<Piece>) {
+        match m {
+            "<|message_model|>" => {
+                self.state = InkState::Header;
+                self.name.clear();
+            }
+            "<|content_thinking|>" => self.state = InkState::Thinking,
+            "<|content_text|>" => self.state = InkState::Text,
+            "<|content_invoke_tool_json|>" => {
+                self.state = InkState::Tool;
+                self.tool.clear();
+            }
+            "<|end_message|>" => {
+                if self.state == InkState::Tool {
+                    let v: Json = serde_json::from_str(self.tool.trim()).unwrap_or(Json::Null);
+                    let name = v.get("name").and_then(Json::as_str).map(str::to_string).unwrap_or_else(|| self.name.trim().to_string());
+                    let args = v.get("args").or_else(|| v.get("arguments")).cloned().unwrap_or(json!({}));
+                    out.push(Piece::Tool(ToolCall { name, arguments: args.to_string() }));
+                }
+                self.state = InkState::Idle;
+            }
+            _ => {} // <|content_model_end_sampling|> and other control markers
+        }
+    }
+}
+
+impl Default for InklingParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OutParser for InklingParser {
+    fn push(&mut self, s: &str, out: &mut Vec<Piece>) {
+        self.buf.push_str(s);
+        loop {
+            match self.buf.find("<|") {
+                Some(i) => match self.buf[i..].find("|>") {
+                    Some(j) => {
+                        let before = self.buf[..i].to_string();
+                        let m = self.buf[i..i + j + 2].to_string();
+                        self.buf.drain(..i + j + 2);
+                        self.text(&before, out);
+                        self.marker(&m, out);
+                    }
+                    None => {
+                        // incomplete marker: emit what precedes it, hold the rest
+                        let before = self.buf[..i].to_string();
+                        self.buf.drain(..i);
+                        self.text(&before, out);
+                        break;
+                    }
+                },
+                None => {
+                    // a trailing '<' may start a marker
+                    let keep = if self.buf.ends_with('<') { 1 } else { 0 };
+                    let cut = self.buf.len() - keep;
+                    let t = self.buf[..cut].to_string();
+                    self.buf.drain(..cut);
+                    self.text(&t, out);
+                    break;
+                }
+            }
+        }
+    }
+    fn finish(&mut self, out: &mut Vec<Piece>) {
+        let rest = std::mem::take(&mut self.buf);
+        self.text(&rest, out);
+        if self.state == InkState::Tool {
+            self.marker("<|end_message|>", out);
+        }
+    }
 }
 
 impl ThinkSplitter {
@@ -247,6 +509,44 @@ mod tests {
     }
 
     #[test]
+    fn inkling_blocks_parse_streaming() {
+        let mut p = InklingParser::new();
+        let mut out = vec![];
+        let stream = "<|message_model|><|content_thinking|>Need weather.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|>";
+        for ch in stream.as_bytes().chunks(7) {
+            p.push(std::str::from_utf8(ch).unwrap(), &mut out);
+        }
+        p.finish(&mut out);
+        let (mut r, mut tools) = (String::new(), vec![]);
+        for x in out {
+            match x {
+                Piece::Reasoning(s) => r += &s,
+                Piece::Tool(t) => tools.push(t),
+                Piece::Content(c) => assert!(c.trim().is_empty(), "unexpected content {c:?}"),
+            }
+        }
+        assert_eq!(r, "Need weather.");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "get_weather");
+        assert_eq!(tools[0].arguments, "{\"city\":\"Paris\"}");
+    }
+
+    #[test]
+    fn py_tojson_matches_python() {
+        let t = ChatTemplate::from_source(
+            "{{ x | tojson(sort_keys=true, separators=(\",\", \":\")) }}|{{ x | tojson }}{% generation %}!{% endgeneration %}".into(),
+        )
+        .unwrap();
+        let env = &t.env;
+        let out = env
+            .get_template("chat")
+            .unwrap()
+            .render(minijinja::context! { x => serde_json::json!({"b": 1, "a": [1, "z"]}) })
+            .unwrap();
+        assert_eq!(out, "{\"a\":[1,\"z\"],\"b\":1}|{\"a\": [1, \"z\"], \"b\": 1}!");
+    }
+
+    #[test]
     fn think_splitter_streams_across_tag_boundaries() {
         let mut s = ThinkSplitter::new(true);
         let mut out = vec![];
@@ -259,6 +559,7 @@ mod tests {
             match p {
                 Piece::Reasoning(x) => r += &x,
                 Piece::Content(x) => c += &x,
+                Piece::Tool(_) => {}
             }
         }
         assert_eq!(r, "Hmm, let me think.");

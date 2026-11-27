@@ -633,15 +633,37 @@ pub mod k_vnni512 {
     }
 }
 
-/// Float-weight rows (f32/f16/bf16): dequantize-on-the-fly dot with xf.
+/// Float-weight rows (f32/f16/bf16) against the original float activation.
+/// F32 rows are read in place (GGUF data is 32-byte aligned) with an
+/// 8-lane dot LLVM vectorizes; half types convert per row.
 fn rows_float(t: WType, w: &[u8], rb: usize, r0: usize, r1: usize, xs: &[&QAct], out: &mut [*mut f32]) {
     let k = xs[0].k;
-    let mut f = vec![0f32; k];
+    #[inline]
+    fn dot8(a: &[f32], b: &[f32]) -> f32 {
+        let mut acc = [0f32; 8];
+        let n8 = a.len() / 8 * 8;
+        for (ca, cb) in a[..n8].chunks_exact(8).zip(b[..n8].chunks_exact(8)) {
+            for l in 0..8 {
+                acc[l] += ca[l] * cb[l];
+            }
+        }
+        let mut s: f32 = acc.iter().sum();
+        for i in n8..a.len() {
+            s += a[i] * b[i];
+        }
+        s
+    }
+    let aligned = t == WType::F32 && (w.as_ptr() as usize) % 4 == 0;
+    let mut f = if aligned { Vec::new() } else { vec![0f32; k] };
     for r in r0..r1 {
-        crate::quant::dequant_row(t, &w[r * rb..(r + 1) * rb], &mut f);
+        let row: &[f32] = if aligned {
+            unsafe { std::slice::from_raw_parts(w.as_ptr().add(r * rb) as *const f32, k) }
+        } else {
+            crate::quant::dequant_row(t, &w[r * rb..(r + 1) * rb], &mut f);
+            &f
+        };
         for (b, x) in xs.iter().enumerate() {
-            let s: f32 = f.iter().zip(&x.xf).map(|(a, b)| a * b).sum();
-            unsafe { *out[b].add(r) = s };
+            unsafe { *out[b].add(r) = dot8(row, &x.xf) };
         }
     }
 }

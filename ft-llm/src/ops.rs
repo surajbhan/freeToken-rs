@@ -86,3 +86,42 @@ pub fn argmax(v: &[f32]) -> u32 {
     }
     bi as u32
 }
+
+/// exp(x) to ~1e-7 relative error (f in [-0.5, 0.5]), branch-free so loops over slices
+/// auto-vectorize (2^n · P(f) with a degree-6 polynomial for 2^f).
+#[inline(always)]
+pub fn exp_fast(x: f32) -> f32 {
+    let x = x.clamp(-87.0, 88.0);
+    let t = x * std::f32::consts::LOG2_E;
+    let n = t.round();
+    let f = t - n;
+    let p = 1.0
+        + f * (0.693_147_2
+            + f * (0.240_226_5 + f * (0.055_504_11 + f * (0.009_618_129 + f * (0.001_333_355_8 + f * 0.000_154_035_3)))));
+    f32::from_bits(((n as i32 + 127) as u32) << 23) * p
+}
+#[inline(always)]
+pub fn sigmoid_fast(x: f32) -> f32 {
+    1.0 / (1.0 + exp_fast(-x))
+}
+#[inline(always)]
+pub fn tanh_fast(x: f32) -> f32 {
+    // 1 - 2/(e^{2x}+1); exact limits at ±inf, no cancellation issue for |x|<1e-4 worth caring about here
+    1.0 - 2.0 / (exp_fast(2.0 * x) + 1.0)
+}
+
+#[cfg(test)]
+mod fast_math_tests {
+    use super::*;
+    #[test]
+    fn fast_math_accuracy() {
+        let mut x = -30.0f32;
+        while x < 30.0 {
+            let (e, t, s) = (exp_fast(x), tanh_fast(x), sigmoid_fast(x));
+            assert!((e - x.exp()).abs() <= 1e-5 * x.exp().max(1e-30), "exp {x}: {e} vs {}", x.exp());
+            assert!((t - x.tanh()).abs() < 2e-6, "tanh {x}: {t} vs {}", x.tanh());
+            assert!((s - 1.0 / (1.0 + (-x).exp())).abs() < 1e-6, "sigmoid {x}");
+            x += 0.0137;
+        }
+    }
+}

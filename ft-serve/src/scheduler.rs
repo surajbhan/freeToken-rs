@@ -34,7 +34,6 @@ pub struct Metrics {
     pub queued: AtomicU64,
     pub steps: AtomicU64,
     pub step_us: AtomicU64,
-    pub prefill_tokens_step_us: AtomicU64,
     pub errors: AtomicU64,
 }
 
@@ -79,9 +78,6 @@ struct Seq {
 }
 
 impl Seq {
-    fn decoding(&self) -> bool {
-        self.cursor >= self.prompt.len()
-    }
     /// send text that can no longer be part of a stop sequence
     fn flush(&mut self, all: bool) -> bool {
         let mut end = if all { self.text.len() } else { self.text.len().saturating_sub(self.holdback) };

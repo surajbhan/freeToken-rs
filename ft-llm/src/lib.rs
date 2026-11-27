@@ -26,11 +26,15 @@ impl CpuModel {
             a => anyhow::bail!("unsupported CPU architecture {a:?} (supported: {})", Self::supported()),
         })
     }
+    /// Runs the step on a rayon worker: nested par_iters then fork
+    /// in-pool instead of each injecting from (and blocking) the caller
+    /// thread — hundreds of tiny parallel regions per token make that
+    /// cross-thread wakeup a measurable cost.
     pub fn forward(&mut self, entries: &[(usize, u32)], want: &[bool]) -> Result<Vec<Vec<f32>>> {
-        match self {
+        rayon::scope(|_| match self {
             CpuModel::Qwen35(m) => m.forward(entries, want),
             CpuModel::Inkling2(m) => m.forward(entries, want),
-        }
+        })
     }
     pub fn reset(&mut self, slot: usize) {
         match self {
@@ -55,6 +59,12 @@ impl CpuModel {
         match self {
             CpuModel::Qwen35(m) => m.weight_bytes(),
             CpuModel::Inkling2(m) => m.active_bytes(),
+        }
+    }
+    pub fn prof_report(&self) -> String {
+        match self {
+            CpuModel::Qwen35(_) => qwen35::prof_report(),
+            CpuModel::Inkling2(_) => inkling2::prof_report(),
         }
     }
     pub fn describe(&self) -> String {

@@ -77,6 +77,8 @@ fn block_layout(ggml_type: u32) -> Result<(usize, usize)> {
         14 => (256, 210), // q6_k
         16 => (256, 66),  // iq2_xxs
         30 => (1, 2),    // bf16
+        39 => (32, 17),  // mxfp4
+        40 => (64, 36),  // nvfp4
         t => bail!("unsupported ggml type {t}"),
     })
 }
