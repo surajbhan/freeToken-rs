@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # freeToken-rs OpenAI-compatible server.
 #
 #   CPU (any x86-64; AVX2 / AVX-512 VNNI picked at runtime):

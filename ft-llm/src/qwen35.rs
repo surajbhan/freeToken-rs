@@ -21,6 +21,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub n_layer: usize,
+    pub n_nextn: usize,
     pub hidden: usize,
     pub n_ff: usize,
     pub n_head: usize,
@@ -47,7 +48,10 @@ impl Config {
         let head_dim = u("attention.key_length")? as usize;
         let tok = g.tensor("token_embd.weight")?;
         Ok(Self {
-            n_layer: u("block_count")? as usize,
+            // block_count includes the MTP/NextN draft block(s) appended
+            // after the trunk; those are not part of the main pass
+            n_layer: (u("block_count")? - g.arch_u64("nextn_predict_layers").unwrap_or(0)) as usize,
+            n_nextn: g.arch_u64("nextn_predict_layers").unwrap_or(0) as usize,
             hidden,
             n_ff: u("feed_forward_length")? as usize,
             n_head: u("attention.head_count")? as usize,
@@ -259,6 +263,7 @@ impl Qwen35 {
     /// different slots are a decode batch. Returns logits for entries whose
     /// `want` flag is set, in order.
     pub fn forward(&mut self, entries: &[(usize, u32)], want: &[bool]) -> Result<Vec<Vec<f32>>> {
+        let t_fwd = std::time::Instant::now();
         let c = self.cfg.clone();
         let n = entries.len();
         let h = c.hidden;
@@ -351,6 +356,7 @@ impl Qwen35 {
         if !sel.is_empty() {
             mm(&self.lm_head, &qr, &mut logits);
         }
+        prof_add(3, t_fwd);
         Ok(logits)
     }
 
@@ -377,66 +383,80 @@ impl Qwen35 {
         let kc = c.conv_k;
         let scale = 1.0 / (dk as f32).sqrt();
         let mut outs = vec![vec![0f32; di]; n];
+        let t_rec = std::time::Instant::now();
+        // phase A (per entry, in order): conv + SiLU, L2 norms, gates
+        let mut ys: Vec<Vec<f32>> = Vec::with_capacity(n);
+        let mut decays = vec![vec![0f32; nvh]; n];
+        let mut betas = vec![vec![0f32; nvh]; n];
         for i in 0..n {
-            let st = &mut self.slots[entries[i].0];
-            // causal depthwise conv over [state(kc-1) | current], then SiLU
-            let conv_state = &mut st.conv[li];
+            let conv_state = &mut self.slots[entries[i].0].conv[li];
             let cur = &qkv[i];
             let mut y = vec![0f32; cd];
-            {
-                let cs = &*conv_state;
-                y.par_chunks_mut(1024).enumerate().for_each(|(ci, yc)| {
-                    for (j, yv) in yc.iter_mut().enumerate() {
-                        let ch = ci * 1024 + j;
-                        let wc = &w.conv[ch * kc..ch * kc + kc];
-                        let mut s = wc[kc - 1] * cur[ch];
-                        for t in 0..kc - 1 {
-                            s += wc[t] * cs[t * cd + ch];
-                        }
-                        *yv = silu(s);
-                    }
-                });
+            for ch in 0..cd {
+                let wc = &w.conv[ch * kc..ch * kc + kc];
+                let mut s = wc[kc - 1] * cur[ch];
+                for t in 0..kc - 1 {
+                    s += wc[t] * conv_state[t * cd + ch];
+                }
+                y[ch] = silu(s);
             }
-            // shift conv state
             if kc > 1 {
                 conv_state.copy_within(cd.., 0);
                 let last = (kc - 2) * cd;
                 conv_state[last..last + cd].copy_from_slice(cur);
             }
-            let (q_all, rest) = y.split_at_mut(kd);
-            let (k_all, v_all) = rest.split_at_mut(kd);
             for hh in 0..nkh {
-                l2norm(&mut q_all[hh * dk..(hh + 1) * dk], c.eps);
-                l2norm(&mut k_all[hh * dk..(hh + 1) * dk], c.eps);
+                l2norm(&mut y[hh * dk..(hh + 1) * dk], c.eps);
+                l2norm(&mut y[kd + hh * dk..kd + (hh + 1) * dk], c.eps);
             }
-            q_all.iter_mut().for_each(|v| *v *= scale);
-            let ssm = &mut st.ssm[li];
-            let alpha = &al[i];
-            let beta = &be[i];
-            let zi = &z[i];
-            let (q_all, k_all, v_all) = (&*q_all, &*k_all, &*v_all);
-            outs[i]
-                .par_chunks_mut(dv)
-                .zip(ssm.par_chunks_mut(dv * dk))
-                .enumerate()
-                .for_each(|(hv, (o, s))| {
-                    let kh = hv % nkh;
-                    let q = &q_all[kh * dk..(kh + 1) * dk];
-                    let k = &k_all[kh * dk..(kh + 1) * dk];
-                    let v = &v_all[hv * dv..(hv + 1) * dv];
-                    let g = softplus(alpha[hv] + w.dt_bias[hv]) * w.a[hv];
-                    let decay = g.exp();
-                    let b = sigmoid(beta[hv]);
-                    delta_rule_step(s, q, k, v, decay, b, o, dk);
-                    // gated RMSNorm: norm(o) * w * silu(z)
-                    let zz = &zi[hv * dv..(hv + 1) * dv];
-                    let ms = o.iter().map(|a| a * a).sum::<f32>() / dv as f32;
-                    let r = 1.0 / (ms + c.eps).sqrt();
-                    for j in 0..dv {
-                        o[j] = o[j] * r * w.norm[j] * silu(zz[j]);
-                    }
-                });
+            y[..kd].iter_mut().for_each(|v| *v *= scale);
+            for hv in 0..nvh {
+                decays[i][hv] = (softplus(al[i][hv] + w.dt_bias[hv]) * w.a[hv]).exp();
+                betas[i][hv] = sigmoid(be[i][hv]);
+            }
+            ys.push(y);
         }
+        // phase B: runs of consecutive same-slot entries; parallel over
+        // (run, value head), each walking its run's tokens in order
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new(); // (slot, start, end)
+        for i in 0..n {
+            match runs.last_mut() {
+                Some(r) if r.0 == entries[i].0 => r.2 = i + 1,
+                _ => runs.push((entries[i].0, i, i + 1)),
+            }
+        }
+        struct P(*mut f32);
+        unsafe impl Send for P {}
+        unsafe impl Sync for P {}
+        let out_ptrs: Vec<P> = outs.iter_mut().map(|o| P(o.as_mut_ptr())).collect();
+        let state_ptrs: Vec<P> = runs.iter().map(|r| P(self.slots[r.0].ssm[li].as_mut_ptr())).collect();
+        {
+            let mut seen = std::collections::HashSet::new();
+            for r in &runs {
+                anyhow::ensure!(seen.insert(r.0), "entries of a slot must be consecutive");
+            }
+        }
+        let tasks: Vec<(usize, usize)> = (0..runs.len()).flat_map(|r| (0..nvh).map(move |h| (r, h))).collect();
+        tasks.par_iter().for_each(|&(ri, hv)| {
+            let (_, a, b) = runs[ri];
+            let kh = hv % nkh;
+            let s = unsafe { std::slice::from_raw_parts_mut(state_ptrs[ri].0.add(hv * dv * dk), dv * dk) };
+            for i in a..b {
+                let y = &ys[i];
+                let q = &y[kh * dk..(kh + 1) * dk];
+                let k = &y[kd + kh * dk..kd + (kh + 1) * dk];
+                let v = &y[2 * kd + hv * dv..2 * kd + (hv + 1) * dv];
+                let o = unsafe { std::slice::from_raw_parts_mut(out_ptrs[i].0.add(hv * dv), dv) };
+                delta_rule_step(s, q, k, v, decays[i][hv], betas[i][hv], o, dk);
+                // gated RMSNorm: norm(o) * w * silu(z)
+                let zz = &z[i][hv * dv..(hv + 1) * dv];
+                let r = 1.0 / (dot(o, o) / dv as f32 + c.eps).sqrt();
+                for j in 0..dv {
+                    o[j] = o[j] * r * w.norm[j] * silu(zz[j]);
+                }
+            }
+        });
+        prof_add(1, t_rec);
         let qo: Vec<QAct> = outs.par_iter().map(|o| QAct::quantize(o)).collect();
         let qr: Vec<&QAct> = qo.iter().collect();
         let mut y = vec![vec![0f32; c.hidden]; n];
@@ -465,6 +485,7 @@ impl Qwen35 {
         let scale = 1.0 / (hd as f32).sqrt();
         let group = nh / nkv;
         let mut outs = vec![vec![0f32; nh * hd]; n];
+        let t_att = std::time::Instant::now();
         for i in 0..n {
             let p = pos[i];
             // k: norm + rope, append k/v
@@ -517,6 +538,7 @@ impl Qwen35 {
                 }
             });
         }
+        prof_add(2, t_att);
         let qo: Vec<QAct> = outs.par_iter().map(|o| QAct::quantize(o)).collect();
         let qr: Vec<&QAct> = qo.iter().collect();
         let mut y = vec![vec![0f32; c.hidden]; n];
@@ -525,9 +547,27 @@ impl Qwen35 {
     }
 }
 
+/// Coarse section timers (FT_PROF=1): matmul / linear-attn recurrence /
+/// attention core; everything else is the remainder of forward().
+pub static PROF: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+fn prof_add(i: usize, t: std::time::Instant) {
+    PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn prof_report() -> String {
+    let g = |i: usize| PROF[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e3;
+    format!("matmul {:.0}ms  lin-recur {:.0}ms  attn-core {:.0}ms  forward-total {:.0}ms", g(0), g(1), g(2), g(3))
+}
+
 fn mm(w: &WMat, xs: &[&QAct], ys: &mut [Vec<f32>]) {
+    let t = std::time::Instant::now();
     let mut yr: Vec<&mut [f32]> = ys.iter_mut().map(|v| v.as_mut_slice()).collect();
     matmul(w, xs, &mut yr);
+    prof_add(0, t);
 }
 
 /// Fused gated delta-rule step for one value head; state rows indexed by
@@ -535,19 +575,26 @@ fn mm(w: &WMat, xs: &[&QAct], ys: &mut [Vec<f32>]) {
 /// o = S q — one pass over the state.
 #[inline]
 fn delta_rule_step(s: &mut [f32], q: &[f32], k: &[f32], v: &[f32], decay: f32, beta: f32, o: &mut [f32], dk: usize) {
+    debug_assert!(dk % 8 == 0);
     for j in 0..v.len() {
         let row = &mut s[j * dk..(j + 1) * dk];
-        let mut sk = 0.0;
-        for i in 0..dk {
-            row[i] *= decay;
-            sk += row[i] * k[i];
+        // 8 independent lanes so LLVM emits packed FMAs
+        let mut acc = [0f32; 8];
+        for (rc, kc) in row.chunks_exact_mut(8).zip(k.chunks_exact(8)) {
+            for l in 0..8 {
+                rc[l] *= decay;
+                acc[l] += rc[l] * kc[l];
+            }
         }
+        let sk: f32 = acc.iter().sum();
         let d = (v[j] - sk) * beta;
-        let mut oq = 0.0;
-        for i in 0..dk {
-            row[i] += d * k[i];
-            oq += row[i] * q[i];
+        let mut acc = [0f32; 8];
+        for ((rc, kc), qc) in row.chunks_exact_mut(8).zip(k.chunks_exact(8)).zip(q.chunks_exact(8)) {
+            for l in 0..8 {
+                rc[l] += d * kc[l];
+                acc[l] += rc[l] * qc[l];
+            }
         }
-        o[j] = oq;
+        o[j] = acc.iter().sum();
     }
 }

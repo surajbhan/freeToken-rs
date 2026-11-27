@@ -50,6 +50,10 @@ fn main() -> anyhow::Result<()> {
         logits = m.forward(&e, &want)?.pop().unwrap();
     }
     let pf = t1.elapsed().as_secs_f64();
+    eprintln!("prefill profile: {}", ft_llm::qwen35::prof_report());
+    for p in ft_llm::qwen35::PROF.iter() {
+        p.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut top: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
     top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     eprintln!(
@@ -74,6 +78,7 @@ fn main() -> anyhow::Result<()> {
     }
     let dt = t2.elapsed().as_secs_f64();
     println!();
+    eprintln!("decode profile: {}", ft_llm::qwen35::prof_report());
     eprintln!(
         "decode {} tokens in {:.2}s = {:.2} tok/s ({:.1} GB/s effective)",
         out.len(),
