@@ -1,0 +1,35 @@
+# docker compose -f deploy/docker-compose.yml --profile cpu up -d
+# docker compose -f deploy/docker-compose.yml --profile gpu up -d
+services:
+  ft-cpu:
+    profiles: ["cpu"]
+    image: freetoken-rs:cpu
+    build: { context: .., target: cpu }
+    ports: ["8000:8000"]
+    volumes: ["ft-models:/models"]
+    environment:
+      FT_HF_REPO: unsloth/Qwen3.8-27B-GGUF
+      FT_HF_FILE: Qwen3.8-27B-Q4_0.gguf
+      FT_NAME: qwen3.8-27b
+      FT_BATCH: "8"
+      FT_CTX: "16384"
+      # FT_API_KEY: change-me
+    restart: unless-stopped
+  ft-gpu:
+    profiles: ["gpu"]
+    image: freetoken-rs:cuda
+    build: { context: .., target: cuda }
+    ports: ["8000:8000"]
+    volumes: ["ft-models:/models"]
+    environment:
+      FT_MODEL: /models/gemma-4-26B-qat-q4_0.gguf
+      FT_NAME: gemma-4-26b-a4b
+      FT_SLOTS: "3300"
+      FT_FRACTION: "1.0"
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }]
+    restart: unless-stopped
+volumes:
+  ft-models: {}

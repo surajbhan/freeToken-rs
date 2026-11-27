@@ -1,0 +1,30 @@
+[package]
+name = "ft-serve"
+version = "0.1.0"
+edition = "2021"
+description = "OpenAI-compatible inference server for freeToken-rs engines"
+
+[features]
+default = []
+# GPU MoE-offload engine (Gemma-4) — needs nvcc at build time
+cuda = ["dep:ft-model", "dep:cudarc"]
+
+[dependencies]
+ft-cpu = { path = "../ft-cpu" }
+ft-gguf = { path = "../ft-gguf" }
+ft-llm = { path = "../ft-llm" }
+ft-model = { path = "../ft-model", optional = true }
+cudarc = { workspace = true, optional = true }
+anyhow.workspace = true
+rayon.workspace = true
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures = "0.3"
+minijinja = { version = "2", features = ["loader", "json", "builtins"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+
+[[bin]]
+name = "ft-serve"
+path = "src/main.rs"
