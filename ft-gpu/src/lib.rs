@@ -42,7 +42,7 @@ const STAGE_BYTES: usize = 96 << 20;
 
 const KERNELS: &[&str] = &[
     "mm_q4k", "mm_q6k", "mm_bf16", "mm_f32", "pair_q4k", "pair_q6k", "rmsnorm_g", "hc_init", "hc_lo", "hc_mean",
-    "hc_combine", "swiglu", "moe_reduce", "gdn_conv", "gdn_prep", "gdn_rec128", "attn_prep", "attn_fwd", "attn_fa256", "qsa_prep", "qsa_ring", "qsa_score", "qsa_topk", "qsa_union", "ple_gate",
+    "hc_combine", "swiglu", "moe_reduce", "gdn_conv", "gdn_prep", "gdn_rec128", "attn_prep", "attn_fwd", "attn_fa256", "attn_prep_tq", "attn_unrot", "qsa_prep", "qsa_ring", "qsa_score", "qsa_topk", "qsa_union", "ple_gate",
     "ple_conv", "gather_rows_f32", "mmkw_q4k", "mmkw_q6k", "mmkw_bf16", "mmkw_f32", "grp_q4k", "grp_q6k",
     "scatter_rows_f32", "quant_q8", "mmq_q4k", "mmq_q6k", "grpq_q4k", "grpq_q6k", "gdn_rec_w", "mmt_q4k", "mmt_q6k", "mmt_bf16", "mmt_f32", "grpt_q4k", "grpt_q6k",
 ];

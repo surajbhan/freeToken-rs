@@ -223,6 +223,10 @@ pub struct Qwen4Gpu {
     sstate: Vec<u64>,
     kc: Vec<u64>,
     vc: Vec<u64>,
+    ksc: Vec<u64>,
+    vsc: Vec<u64>,
+    pub kv_q4: bool,
+    tq_signs: u64,
     ple_hist: u64,
     pub pos: Vec<usize>,
     prev: Vec<Vec<i64>>,
@@ -420,12 +424,44 @@ impl Qwen4Gpu {
             cstate.push(dev.alloc(max_batch * (cfg.conv_k - 1) * cd * 4)?);
             sstate.push(dev.alloc(max_batch * cfg.n_vh * dv * cfg.d_state * 4)?);
         }
+        // KV cache: f16, or TurboQuant 4-bit (rotated, 128 B codes + f16 scale
+        // per head vector: 3.9x smaller). FT_KV=f16|q4
+        let kv_q4 = cfg.head_dim == 256 && std::env::var("FT_KV").map_or(true, |v| v != "f16");
         let mut kc = Vec::new();
         let mut vc = Vec::new();
+        let mut ksc = Vec::new();
+        let mut vsc = Vec::new();
+        let cells = max_batch * max_seq * cfg.n_kv;
         for _ in 0..n_attn {
-            kc.push(dev.alloc(max_batch * max_seq * cfg.n_kv * cfg.head_dim * 2)?);
-            vc.push(dev.alloc(max_batch * max_seq * cfg.n_kv * cfg.head_dim * 2)?);
+            if kv_q4 {
+                kc.push(dev.alloc(cells * 128)?);
+                vc.push(dev.alloc(cells * 128)?);
+                ksc.push(dev.alloc(cells * 2)?);
+                vsc.push(dev.alloc(cells * 2)?);
+            } else {
+                kc.push(dev.alloc(cells * cfg.head_dim * 2)?);
+                vc.push(dev.alloc(cells * cfg.head_dim * 2)?);
+                ksc.push(0);
+                vsc.push(0);
+            }
         }
+        eprintln!(
+            "ft-gpu qwen4: KV cache {} {:.2} GB ({:.1} KB/token)",
+            if kv_q4 { "turboquant-4bit" } else { "f16" },
+            (n_attn * cells * if kv_q4 { 2 * 130 } else { 2 * cfg.head_dim * 2 }) as f64 / 1e9,
+            (n_attn * cfg.n_kv * if kv_q4 { 2 * 130 } else { 2 * cfg.head_dim * 2 }) as f64 / 1e3
+        );
+        // fixed random signs of the rotation
+        let mut rs = 0x9e3779b97f4a7c15u64;
+        let signs: Vec<f32> = (0..256)
+            .map(|_| {
+                rs ^= rs << 13;
+                rs ^= rs >> 7;
+                rs ^= rs << 17;
+                if rs & 1 == 1 { 1.0 } else { -1.0 }
+            })
+            .collect();
+        let tq_signs = dev.upload(&signs)?;
         let n_qsa = layers.iter().filter(|l| matches!(&l.mix, MixG::Attn(a) if a.qsa.is_some())).count();
         let qsa = if n_qsa > 0 {
             let max_pool = max_seq / 4 + 1;
@@ -596,6 +632,10 @@ impl Qwen4Gpu {
             sstate,
             kc,
             vc,
+            ksc,
+            vsc,
+            kv_q4,
+            tq_signs,
             ple_hist,
             pos: vec![0; max_batch],
             prev: vec![vec![-1; cfg.ple_ngram.saturating_sub(1)]; max_batch],
@@ -1004,12 +1044,20 @@ impl Qwen4Gpu {
         d.mm(&w.k, s.cur, c.hidden, s.kx, nkv * hd, n, false)?;
         d.mm(&w.v, s.cur, c.hidden, s.vx, nkv * hd, n, false)?;
         anyhow::ensure!(hd == 256, "attention kernels assume head_dim 256");
+        if self.kv_q4 {
+            d.launch("attn_prep_tq", (n as u32, nh as u32, 1), 256, &[A::P(s.big), A::I(ldq as i32), A::P(s.kx), A::P(s.vx), A::I((nkv * hd) as i32), A::P(s.slot), A::P(s.pos), A::P(w.qn), A::P(w.kn), A::P(self.inv_freq), A::I(c.n_rot as i32), A::I(nh as i32), A::I(nkv as i32), A::I(hd as i32), A::F(c.eps), A::P(s.q), A::P(self.kc[ai]), A::P(self.ksc[ai]), A::P(self.vc[ai]), A::P(self.vsc[ai]), A::I(self.max_seq as i32), A::P(self.tq_signs)])?;
+        } else {
         d.launch("attn_prep", (n as u32, nh as u32, 1), hd as u32, &[A::P(s.big), A::I(ldq as i32), A::P(s.kx), A::P(s.vx), A::I((nkv * hd) as i32), A::P(s.slot), A::P(s.pos), A::P(w.qn), A::P(w.kn), A::P(self.inv_freq), A::I(c.n_rot as i32), A::I(nh as i32), A::I(nkv as i32), A::I(hd as i32), A::F(c.eps), A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::I(self.max_seq as i32)])?;
+        }
         let fa_ok = 64 % (nh / nkv) == 0;
         // tensor-core flash attention; each query tile packs up to 64/G
         // consecutive tokens of one sequence x the G query heads of a KV head
         let fa = |l: u64, cnt: u64, bm: u64, w: usize, lmax: usize| -> Result<()> {
-            d.launch_smem("attn_fa256", (n_tiles as u32, nkv as u32, 1), 128, crate::FA256_SMEM as u32, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(n as i32), A::I(nh as i32), A::I(nkv as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o), A::P(s.tiles), A::P(l), A::I(lmax as i32), A::P(cnt), A::P(bm), A::I(w as i32)])
+            d.launch_smem("attn_fa256", (n_tiles as u32, nkv as u32, 1), 128, crate::FA256_SMEM as u32, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(n as i32), A::I(nh as i32), A::I(nkv as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o), A::P(s.tiles), A::P(l), A::I(lmax as i32), A::P(cnt), A::P(bm), A::I(w as i32), A::P(self.ksc[ai]), A::P(self.vsc[ai])])?;
+            if self.kv_q4 {
+                d.launch("attn_unrot", (n as u32, nh as u32, 1), 256, &[A::P(s.o), A::P(s.big), A::I(ldq as i32), A::I(nh as i32), A::P(self.tq_signs)])?;
+            }
+            Ok(())
         };
         if let (Some(qw), Some(q), true) = (&w.qsa, &self.qsa, self.qsa_enabled) {
             // indexer: queries, pooled keys of completed pools, raw-key ring
@@ -1030,10 +1078,11 @@ impl Qwen4Gpu {
         }
         // any prompt chunk in the step: flash for all tiles (decode tokens get
         // single-token tiles); pure decode below the QSA budget: attn_fwd
-        if longest_run >= self.fa_min && fa_ok {
+        if (longest_run >= self.fa_min || self.kv_q4) && fa_ok {
             fa(0, 0, 0, 0, 0)?;
             return d.mm(&w.o, s.o, nh * hd, s.out, c.hidden, n, false);
         }
+        anyhow::ensure!(!self.kv_q4, "quantized KV needs the flash path");
         d.launch("attn_fwd", (n as u32, nh as u32, 1), 256, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(nh as i32), A::I(nkv as i32), A::I(hd as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o)])?;
         d.mm(&w.o, s.o, nh * hd, s.out, c.hidden, n, false)
     }

@@ -215,6 +215,45 @@ fn main() -> anyhow::Result<()> {
                 last = argmax(&lg[0]) as u32;
             }
             println!("decode at ctx {}: {:.1} tok/s", n + follow, gen as f64 / t.elapsed().as_secs_f64());
+            // more users: each slot gets its own long context, then batched decode
+            let users = argn("users", 1).min(batch);
+            if users > 1 {
+                let mut last = vec![0u32; users];
+                for u in 1..users {
+                    m.reset_slot(u)?;
+                    let off = (u * 7919) % base.len();
+                    let toks: Vec<u32> = base.iter().cycle().skip(off).take(n).copied().collect();
+                    let t = Instant::now();
+                    let mut lg = Vec::new();
+                    for (ci, part) in toks.chunks(cap).enumerate() {
+                        let e: Vec<(usize, u32)> = part.iter().map(|&t| (u, t)).collect();
+                        let mut want = vec![false; part.len()];
+                        if (ci + 1) * cap >= toks.len() {
+                            *want.last_mut().unwrap() = true;
+                        }
+                        lg = m.forward(&e, &want)?;
+                    }
+                    last[u] = argmax(&lg[0]) as u32;
+                    println!("user {u}: cold TTFT ({n} tokens) {:.1}s", t.elapsed().as_secs_f64());
+                }
+                last[0] = 0;
+                for warm in [true, false] {
+                    let steps = if warm { 8 } else { gen.max(16) };
+                    let t = Instant::now();
+                    for _ in 0..steps {
+                        let e: Vec<(usize, u32)> = (0..users).map(|u| (u, last[u])).collect();
+                        let lg = m.forward(&e, &vec![true; users])?;
+                        for u in 0..users {
+                            last[u] = argmax(&lg[u]) as u32;
+                        }
+                    }
+                    if !warm {
+                        let dt = t.elapsed().as_secs_f64() / steps as f64;
+                        println!("decode {users} users at ~{n} ctx each: {:.1} ms/step -> {:.1} tok/s per user", dt * 1e3, 1.0 / dt);
+                    }
+                }
+                return Ok(());
+            }
             // next request sharing the first n tokens: rewind and prefill the rest
             let t = Instant::now();
             m.restore(0, &snap)?;

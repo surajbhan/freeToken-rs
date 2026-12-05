@@ -1049,6 +1049,111 @@ MMT_KERNEL(mmt_f32, F32, 64)
 MMT_KERNEL(grpt_q4k, Q4K, 32)
 MMT_KERNEL(grpt_q6k, Q6K, 32)
 
+// ---- TurboQuant-style KV cache: random-sign Hadamard rotation, then a
+// 4-bit Lloyd-Max codebook for N(0,1) with one least-squares scale per
+// 256-wide head vector (128 B codes + f16 scale instead of 512 B).
+__constant__ float TQ_L4[16] = {-2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3881f, -0.1284f,
+                                0.1284f,  0.3881f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f};
+__constant__ float TQ_T4[7] = {0.2582f, 0.5224f, 0.7996f, 1.0993f, 1.4371f, 1.8435f, 2.4008f};
+
+// in-place normalised fast Walsh-Hadamard transform of buf[0..256) by 256 threads
+__device__ void fwht256(float* buf) {
+    const int i = threadIdx.x;
+    for (int h = 1; h < 256; h <<= 1) {
+        __syncthreads();
+        if ((i & h) == 0) {
+            const float a = buf[i], b = buf[i + h];
+            buf[i] = a + b;
+            buf[i + h] = a - b;
+        }
+    }
+    __syncthreads();
+    buf[i] *= 0.0625f;
+    __syncthreads();
+}
+
+__device__ float block_sum256(float v, float* red) {
+    v = warp_sum(v);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float t = 0.f;
+    for (int w = 0; w < 8; w++) t += red[w];
+    return t;
+}
+
+// rotate x (thread i holds x_i) and quantize: writes 128 code bytes + scale
+__device__ void tq_store(float x, const float* sg, float* buf, float* red, unsigned char* codes_sm,
+                         unsigned char* dst, __half* dsc) {
+    const int i = threadIdx.x;
+    buf[i] = x * sg[i];
+    fwht256(buf);
+    const float y = buf[i];
+    const float sig = sqrtf(block_sum256(y * y, red) / 256.f) + 1e-20f;
+    const float u = fabsf(y) / sig;
+    int c = 0;
+#pragma unroll
+    for (int k = 0; k < 7; k++) c += u > TQ_T4[k];
+    const int idx = y < 0.f ? 7 - c : 8 + c;
+    const float l = TQ_L4[idx];
+    const float num = block_sum256(y * l, red), den = block_sum256(l * l, red);
+    codes_sm[i] = (unsigned char)idx;
+    __syncthreads();
+    if (i < 128) dst[i] = codes_sm[2 * i] | (codes_sm[2 * i + 1] << 4);
+    if (i == 0) *dsc = __float2half(den > 0.f ? num / den : 0.f);
+}
+
+// attn_prep with a TurboQuant cache: q is rotated too (q.k is preserved).
+// Kq/Vq: [slot][max_seq][nkv][128] bytes, Ks/Vs: [slot][max_seq][nkv] f16.
+extern "C" __global__ void attn_prep_tq(const float* Qf, int ldq, const float* Kx, const float* Vx, int ldkv,
+                                        const int* slot, const int* pos, const float* qn, const float* kn,
+                                        const float* inv_freq, int n_rot, int nh, int nkv, int hd, float eps,
+                                        float* Q, unsigned char* Kq, __half* Ks, unsigned char* Vq, __half* Vs,
+                                        int max_seq, const float* sg) {
+    const int e = blockIdx.x, h = blockIdx.y, i = threadIdx.x;  // 256 threads (hd == 256)
+    __shared__ float buf[256], red[8];
+    __shared__ unsigned char cs[256];
+    const int p = pos[e];
+    auto norm_rope = [&](const float* src, const float* g) -> float {
+        const float x = src[i];
+        const float tot = block_sum256(x * x, red);
+        buf[i] = x * rsqrtf(tot / hd + eps) * g[i];
+        __syncthreads();
+        float out = buf[i];
+        const int half = n_rot / 2;
+        if (i < n_rot) {
+            const int fi = i < half ? i : i - half;
+            float sn, cs2;
+            __sincosf((float)p * inv_freq[fi], &sn, &cs2);
+            out = i < half ? buf[i] * cs2 - buf[i + half] * sn : buf[i] * cs2 + buf[i - half] * sn;
+        }
+        __syncthreads();
+        return out;
+    };
+    const float qv = norm_rope(Qf + (size_t)e * ldq + (size_t)h * 2 * hd, qn);
+    buf[i] = qv * sg[i];
+    fwht256(buf);
+    Q[((size_t)e * nh + h) * hd + i] = buf[i];
+    if (h < nkv) {
+        const size_t rec = ((size_t)slot[e] * max_seq + p) * nkv + h;
+        const float kv = norm_rope(Kx + (size_t)e * ldkv + h * hd, kn);
+        tq_store(kv, sg, buf, red, cs, Kq + rec * 128, Ks + rec);
+        __syncthreads();
+        tq_store(Vx[(size_t)e * ldkv + h * hd + i], sg, buf, red, cs, Vq + rec * 128, Vs + rec);
+    }
+}
+
+// O (rotated attention output, ungated) -> O = sign * H(O) * sigmoid(gate).
+// Grid (n, nh), 256 threads.
+extern "C" __global__ void attn_unrot(float* O, const float* Qf, int ldq, int nh, const float* sg) {
+    const int e = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    __shared__ float buf[256];
+    float* o = O + ((size_t)e * nh + h) * 256;
+    buf[i] = o[i];
+    fwht256(buf);
+    o[i] = buf[i] * sg[i] * sigm(Qf[(size_t)e * ldq + (size_t)h * 512 + 256 + i]);
+}
+
 // ---- flash-attention prefill (mma.sync m16n8k16, f16 in / f32 accumulate)
 // Block = 4 warps, 64 query rows packed as (token, head-in-GQA-group) so the
 // 8 query heads that share a KV head reuse each K/V tile (8x less KV traffic).
@@ -1075,7 +1180,8 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
 template <int HD>
 __device__ void fa_body(const float* Q, const __half* Kc, const __half* Vc, const int* slot, const int* pos, int n,
                         int nh, int nkv, int max_seq, float scale, const float* Qf, int ldq, float* O, const int* tiles,
-                        const int* L, int lmax, const int* C, const unsigned* BM, int W) {
+                        const int* L, int lmax, const int* C, const unsigned* BM, int W, const __half* Ksc,
+                        const __half* Vsc) {
     extern __shared__ __align__(16) unsigned char fa_smem[];
     constexpr int HP = HD + 8, VP = FA_BK + 8, FNT = HD / 8;
     __half* Qs = (__half*)fa_smem;
@@ -1130,7 +1236,21 @@ __device__ void fa_body(const float* Q, const __half* Kc, const __half* Vc, cons
             const int j = i / (HD / 8), d = (i % (HD / 8)) * 8;
             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
             const int kpos = kp[j];
-            if (kpos >= 0) {
+            if (kpos >= 0 && Ksc) {
+                // 4-bit codes: 8 dims = 4 bytes; dequantize to f16
+                const size_t rec = (size_t)slot[tok0] * max_seq * nkv + (size_t)kpos * nkv + kvh;
+                const unsigned kc4 = *(const unsigned*)((const unsigned char*)Kc + rec * 128 + d / 2);
+                const unsigned vc4 = *(const unsigned*)((const unsigned char*)Vc + rec * 128 + d / 2);
+                const float ks = __half2float(Ksc[rec]), vs = __half2float(Vsc[rec]);
+                __half2* kh = (__half2*)&kv;
+                __half2* vh2 = (__half2*)&vv;
+#pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    const unsigned kb = (kc4 >> (8 * u)) & 255u, vb = (vc4 >> (8 * u)) & 255u;
+                    kh[u] = __floats2half2_rn(TQ_L4[kb & 15] * ks, TQ_L4[kb >> 4] * ks);
+                    vh2[u] = __floats2half2_rn(TQ_L4[vb & 15] * vs, TQ_L4[vb >> 4] * vs);
+                }
+            } else if (kpos >= 0) {
                 const size_t off = base + ((size_t)kpos * nkv + kvh) * HD + d;
                 kv = *(const uint4*)(Kc + off);
                 vv = *(const uint4*)(Vc + off);
@@ -1233,8 +1353,9 @@ __device__ void fa_body(const float* Q, const __half* Kc, const __half* Vc, cons
 #pragma unroll
         for (int j = 0; j < FNT; j++) {
             const int d = j * 8 + t4 * 2;
-            op[d] = o[j][rr * 2] * inv * sigm(gp[d]);
-            op[d + 1] = o[j][rr * 2 + 1] * inv * sigm(gp[d + 1]);
+            // rotated (TurboQuant) cache: attn_unrot applies the gate later
+            op[d] = o[j][rr * 2] * inv * (Ksc ? 1.f : sigm(gp[d]));
+            op[d + 1] = o[j][rr * 2 + 1] * inv * (Ksc ? 1.f : sigm(gp[d + 1]));
         }
     }
 }
@@ -1242,8 +1363,9 @@ extern "C" __global__ void __launch_bounds__(128) attn_fa256(const float* Q, con
                                                              const int* slot, const int* pos, int n, int nh, int nkv,
                                                              int max_seq, float scale, const float* Qf, int ldq,
                                                              float* O, const int* tiles, const int* L, int lmax,
-                                                             const int* C, const unsigned* BM, int W) {
-    fa_body<256>(Q, Kc, Vc, slot, pos, n, nh, nkv, max_seq, scale, Qf, ldq, O, tiles, L, lmax, C, BM, W);
+                                                             const int* C, const unsigned* BM, int W,
+                                                             const __half* Ksc, const __half* Vsc) {
+    fa_body<256>(Q, Kc, Vc, slot, pos, n, nh, nkv, max_seq, scale, Qf, ldq, O, tiles, L, lmax, C, BM, W, Ksc, Vsc);
 }
 
 // ---- QSA sparse attention (indexer over pools of 4 cells, top-k pools + tail)
