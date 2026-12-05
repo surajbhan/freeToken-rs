@@ -95,6 +95,7 @@ pub struct TensorInfo {
 
 pub struct Gguf {
     mmap: Mmap,
+    file: File,
     pub meta: HashMap<String, Value>,
     pub tensors: HashMap<String, TensorInfo>,
     data_start: usize,
@@ -201,7 +202,7 @@ impl Gguf {
             .unwrap_or(32) as usize;
         let data_start = r.pos.div_ceil(alignment) * alignment;
 
-        Ok(Self { mmap, meta, tensors, data_start })
+        Ok(Self { mmap, file, meta, tensors, data_start })
     }
 
     pub fn tensor(&self, name: &str) -> Result<&TensorInfo> {
@@ -238,10 +239,22 @@ impl Gguf {
     /// sequential reads), so random-access tensors — embedding tables, CPU-
     /// side experts — never page in from disk mid-request. Returns bytes.
     pub fn prefault(&self) -> usize {
-        self.advise_willneed();
+        self.prefault_skip(&[])
+    }
+
+    /// `prefault` except the given byte ranges of the mapping (e.g. tensors
+    /// that get copied elsewhere and released). Returns bytes touched.
+    pub fn prefault_skip(&self, skip: &[std::ops::Range<usize>]) -> usize {
         let m: &[u8] = &self.mmap;
         let chunk = 1 << 20;
         let n = m.len().div_ceil(chunk);
+        let skipped = |i: usize| {
+            let (a, b) = (i * chunk, ((i + 1) * chunk).min(m.len()));
+            skip.iter().any(|r| r.start <= a && b <= r.end)
+        };
+        if skip.is_empty() {
+            self.advise_willneed();
+        }
         let threads = std::thread::available_parallelism().map_or(4, |v| v.get()).min(16);
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|sc| {
@@ -253,6 +266,9 @@ impl Gguf {
                         if i >= n {
                             break;
                         }
+                        if skipped(i) {
+                            continue;
+                        }
                         let c = &m[i * chunk..((i + 1) * chunk).min(m.len())];
                         for p in c.iter().step_by(4096) {
                             acc ^= *p;
@@ -262,7 +278,30 @@ impl Gguf {
                 });
             }
         });
-        m.len()
+        m.len() - (0..n).filter(|&i| skipped(i)).map(|i| ((i + 1) * chunk).min(m.len()) - i * chunk).sum::<usize>()
+    }
+
+    /// Byte range of a slice of the mapping (e.g. tensor data) within it.
+    pub fn range_of(&self, data: &[u8]) -> std::ops::Range<usize> {
+        let a = data.as_ptr() as usize - self.mmap.as_ptr() as usize;
+        assert!(a + data.len() <= self.mmap.len(), "slice not in this mapping");
+        a..a + data.len()
+    }
+
+    /// Drop a slice of the mapping from this process and from the page
+    /// cache (clean file pages only; the file is never written). For tensors
+    /// that were copied to their own memory.
+    pub fn release(&self, data: &[u8]) {
+        use std::os::fd::AsRawFd;
+        let r = self.range_of(data);
+        let (a, b) = (r.start.div_ceil(4096) * 4096, r.end / 4096 * 4096);
+        if b <= a {
+            return;
+        }
+        unsafe {
+            let _ = self.mmap.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, a, b - a);
+            libc::posix_fadvise(self.file.as_raw_fd(), a as libc::off_t, (b - a) as libc::off_t, libc::POSIX_FADV_DONTNEED);
+        }
     }
 
     pub fn tensor_data(&self, name: &str) -> Result<&[u8]> {

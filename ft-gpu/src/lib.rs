@@ -180,16 +180,16 @@ impl Dev {
         Ok(())
     }
 
-    /// Page-lock an existing host range (e.g. a read-only GGUF mmap) so
-    /// `htod` from it is a true async DMA at full PCIe bandwidth.
-    pub fn register_host(&self, ptr: *const u8, len: usize) -> Result<()> {
-        let a = ptr as usize & !4095;
-        let e = (ptr as usize + len + 4095) & !4095;
-        let rc = unsafe { sys::cuMemHostRegister_v2(a as *mut _, e - a, sys::CU_MEMHOSTREGISTER_READ_ONLY) };
-        if rc != sys::CUresult::CUDA_SUCCESS && rc != sys::CUresult::CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED {
-            bail!("cuMemHostRegister failed: {rc:?}");
+    /// Page-locked anonymous host memory (lives for the process). Never
+    /// page-lock file-backed mmaps instead: on unpin the kernel dirty-accounts
+    /// them (seen on 6.8: Dirty > MemTotal, every writer throttled until reboot).
+    pub fn host_alloc(&self, bytes: usize) -> Result<&'static mut [u8]> {
+        let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { sys::cuMemHostAlloc(&mut p, bytes.max(1), 0) };
+        if rc != sys::CUresult::CUDA_SUCCESS {
+            bail!("cuMemHostAlloc({bytes}) failed: {rc:?}");
         }
-        Ok(())
+        Ok(unsafe { std::slice::from_raw_parts_mut(p as *mut u8, bytes) })
     }
 
     pub fn sync(&self) -> Result<()> {

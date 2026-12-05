@@ -13,6 +13,7 @@ use ft_cpu::{QAct, WMat, WType};
 use ft_gguf::Gguf;
 use ft_llm::qwen4::Config;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 struct HcG {
@@ -210,12 +211,50 @@ impl Qwen4Gpu {
     /// `cache_gb`: VRAM for the routed-expert cache; `cap`: max tokens per step.
     pub fn load(g: Arc<Gguf>, ordinal: usize, max_batch: usize, max_seq: usize, cap: usize, cache_gb: f64) -> Result<Self> {
         let cfg = Config::from_gguf(&g)?;
+        let mut dev = Dev::new(ordinal)?;
+        // Routed experts go to page-locked anonymous memory (so prefill can
+        // DMA them at full PCIe speed; the CPU computes from the same copy)
+        // and their file pages are released, so RAM use stays ~the same.
+        let exp_names: Vec<String> = (0..cfg.n_layer)
+            .flat_map(|l| ["gate", "up", "down"].map(|k| format!("blk.{l}.ffn_{k}_exps.weight")))
+            .collect();
+        let exp_bytes: usize = exp_names.iter().map(|n| g.tensor_data(n).map_or(0, |d| d.len())).sum();
+        let mem_avail = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<usize>().ok()))
+            .map_or(0, |kb| kb * 1024);
+        let want_pin = std::env::var("FT_STREAM_SLOTS").map_or(true, |v| v != "0");
+        let mut pinned: HashMap<String, &'static [u8]> = HashMap::new();
+        if want_pin && mem_avail > exp_bytes + (6 << 30) {
+            let t = std::time::Instant::now();
+            for n in &exp_names {
+                let src = g.tensor_data(n)?;
+                let dst = dev.host_alloc(src.len())?;
+                dst.par_chunks_mut(4 << 20).zip(src.par_chunks(4 << 20)).for_each(|(d, s)| d.copy_from_slice(s));
+                g.release(src);
+                pinned.insert(n.clone(), dst);
+            }
+            eprintln!("ft-gpu qwen4: experts copied to {:.1} GB of pinned RAM in {:.1}s", exp_bytes as f64 / 1e9, t.elapsed().as_secs_f64());
+        } else if want_pin {
+            eprintln!(
+                "ft-gpu qwen4: not enough free RAM to pin experts ({:.1} GB needed, {:.1} GB available); prefill streaming off",
+                (exp_bytes + (6 << 30)) as f64 / 1e9,
+                mem_avail as f64 / 1e9
+            );
+        }
         if std::env::var("FT_PREFAULT").map_or(true, |v| v != "0") {
             let t = std::time::Instant::now();
-            let b = g.prefault();
+            let skip: Vec<_> = pinned.keys().map(|n| g.range_of(g.tensor_data(n).unwrap())).collect();
+            let b = g.prefault_skip(&skip);
             eprintln!("ft-gpu qwen4: prefaulted {:.1} GB of weights into RAM in {:.1}s", b as f64 / 1e9, t.elapsed().as_secs_f64());
         }
-        let mut dev = Dev::new(ordinal)?;
+        let ewmat = |n: &str| -> Result<WMat> {
+            let w = wmat(&g, n)?;
+            Ok(match pinned.get(n) {
+                Some(d) => unsafe { WMat::new(w.t, w.k, w.rows, d) },
+                None => w,
+            })
+        };
         let up_w = |dev: &mut Dev, n: &str| -> Result<GW> { dev.upload_w(&wmat(&g, n)?) };
         let up_f = |dev: &mut Dev, n: &str| -> Result<u64> { dev.upload(&vecf(&g, n)?) };
         let hc = |dev: &mut Dev, norm: &str, down: &str, di: &str, up: &str| -> Result<HcG> {
@@ -273,9 +312,9 @@ impl Qwen4Gpu {
             let sh_inp_v = vecf(&g, &p("ffn_gate_inp_shexp.weight"))?;
             let sh_inp = GW { p: dev.upload(&sh_inp_v)?, t: WType::F32, k: cfg.hidden, rows: 1 };
             let eh = ExpertsH {
-                gate: wmat(&g, &p("ffn_gate_exps.weight"))?,
-                up: wmat(&g, &p("ffn_up_exps.weight"))?,
-                down: wmat(&g, &p("ffn_down_exps.weight"))?,
+                gate: ewmat(&p("ffn_gate_exps.weight"))?,
+                up: ewmat(&p("ffn_up_exps.weight"))?,
+                down: ewmat(&p("ffn_down_exps.weight"))?,
             };
             anyhow::ensure!(eh.gate.t == WType::Q4K && eh.up.t == WType::Q4K, "expert gate/up must be q4_K");
             anyhow::ensure!(matches!(eh.down.t, WType::Q4K | WType::Q6K), "expert down must be q4_K/q6_K");
@@ -391,49 +430,37 @@ impl Qwen4Gpu {
         let base = dev.alloc(n_slots * slot_bytes)?;
         // page-lock the expert tensors (read-only mmap) for direct DMA, then
         // staging slots for prefill streaming
-        // DISABLED by default: cuMemHostRegister on a file-backed mmap leaves
-        // the pages dirty-accounted on unpin (kernel 6.8: Dirty grew past
-        // MemTotal, every writer on the host throttled in balance_dirty_pages
-        // until reboot). Needs a pinned anonymous copy instead.
-        let mut stream_slots: usize = std::env::var("FT_STREAM_SLOTS_UNSAFE_MMAP_PIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut stream_slots: usize = if pinned.len() == exp_names.len() {
+            std::env::var("FT_STREAM_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
+        } else {
+            0
+        };
         let mut stream_base = 0;
         let mut pcie_exp_s = 0.0;
         if stream_slots > 0 {
-            let t = std::time::Instant::now();
-            let pinned = layers.iter().try_for_each(|l| -> Result<()> {
-                for w in [&l.eh.gate, &l.eh.up, &l.eh.down] {
-                    dev.register_host(w.data().as_ptr(), w.bytes())?;
-                }
-                Ok(())
-            });
-            match pinned {
-                Ok(()) => {
-                    stream_base = dev.alloc(stream_slots * slot_bytes)?;
-                    // measure PCIe cost per expert
-                    dev.sync()?;
-                    let t1 = std::time::Instant::now();
-                    let reps = stream_slots.min(32);
-                    for i in 0..reps {
-                        let eh = &layers[i % layers.len()].eh;
-                        let dst = stream_base + (i * slot_bytes) as u64;
-                        dev.htod(dst, eh.gate.rows_view(i * ff, ff).data())?;
-                        dev.htod(dst + gate_b as u64, eh.up.rows_view(i * ff, ff).data())?;
-                        dev.htod(dst + 2 * gate_b as u64, eh.down.rows_view(i * h, h).data())?;
-                    }
-                    dev.sync()?;
-                    pcie_exp_s = t1.elapsed().as_secs_f64() / reps as f64;
-                    eprintln!(
-                        "ft-gpu qwen4: pinned expert weights in {:.1}s; {} streaming slots, {:.2} ms/expert ({:.1} GB/s)",
-                        t.elapsed().as_secs_f64(),
-                        stream_slots,
-                        pcie_exp_s * 1e3,
-                        slot_bytes as f64 / pcie_exp_s / 1e9
-                    );
-                }
-                Err(e) => {
-                    eprintln!("ft-gpu qwen4: cannot pin expert weights ({e}); prefill streaming off");
-                    stream_slots = 0;
-                }
+            stream_base = dev.alloc(stream_slots * slot_bytes)?;
+            // measure PCIe cost per expert
+            dev.sync()?;
+            let t1 = std::time::Instant::now();
+            let reps = stream_slots.min(32);
+            for i in 0..reps {
+                let eh = &layers[i % layers.len()].eh;
+                let dst = stream_base + (i * slot_bytes) as u64;
+                dev.htod(dst, eh.gate.rows_view(i * ff, ff).data())?;
+                dev.htod(dst + gate_b as u64, eh.up.rows_view(i * ff, ff).data())?;
+                dev.htod(dst + 2 * gate_b as u64, eh.down.rows_view(i * h, h).data())?;
+            }
+            dev.sync()?;
+            pcie_exp_s = t1.elapsed().as_secs_f64() / reps as f64;
+            eprintln!(
+                "ft-gpu qwen4: {} prefill streaming slots, {:.2} ms/expert ({:.1} GB/s)",
+                stream_slots,
+                pcie_exp_s * 1e3,
+                slot_bytes as f64 / pcie_exp_s / 1e9
+            );
+            if pcie_exp_s * 3.0e9 > slot_bytes as f64 {
+                eprintln!("ft-gpu qwen4: PCIe too slow for streaming; off");
+                stream_slots = 0;
             }
         }
         let cache = ExpertCache {
