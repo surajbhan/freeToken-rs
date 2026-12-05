@@ -406,7 +406,12 @@ fn main() -> anyhow::Result<()> {
     let template = ChatTemplate::from_gguf(&g)?;
     let arch = g.arch().to_string();
     let (engine, codec): (Box<dyn engine::Engine>, Arc<dyn Codec>) = match arch.as_str() {
-        "qwen35" | "inkling2" | "inkling2_loop" => {
+        #[cfg(feature = "cuda")]
+        "qwen4exp" if opt("device").as_deref() != Some("cpu") => {
+            let tok = Arc::new(ft_llm::bpe::BpeTokenizer::from_gguf(&g)?);
+            (gpu::load_qwen4(g.clone(), batch, ctx, chunk)?, tok)
+        }
+        "qwen35" | "qwen4exp" | "inkling2" | "inkling2_loop" => {
             let tok = Arc::new(ft_llm::bpe::BpeTokenizer::from_gguf(&g)?);
             let m = ft_llm::CpuModel::load(g.clone(), batch, ctx)?;
             (Box::new(engine::CpuEngine { m, chunk }), tok)

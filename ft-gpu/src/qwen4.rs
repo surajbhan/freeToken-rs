@@ -1,0 +1,940 @@
+//! Qwen4 MoE (`qwen4exp`) on one GPU + CPU: the dense path (hyper-
+//! connection mixers, DeltaNet / gated attention, shared expert, router,
+//! lm_head) runs on the GPU; routed experts run on the GPU when they are in
+//! the VRAM expert cache and on the CPU (ft-cpu kernels over the mmap)
+//! otherwise, overlapped with the GPU's cached-expert work. The cache is
+//! refilled between steps from decayed routing frequencies.
+//!
+//! Numerics mirror ft_llm::qwen4 (the CPU reference) / llama.cpp qwen4exp.
+
+use crate::{Dev, A, GW};
+use anyhow::{Context, Result};
+use ft_cpu::{QAct, WMat, WType};
+use ft_gguf::Gguf;
+use ft_llm::qwen4::Config;
+use rayon::prelude::*;
+use std::sync::Arc;
+
+struct HcG {
+    norm: u64,
+    down: GW,
+    up: GW,
+    inject: bool,
+}
+
+struct LinG {
+    qkvz: GW,
+    ba: GW,
+    conv: u64,
+    dt_bias: u64,
+    a: u64,
+    norm: u64,
+    out: GW,
+}
+
+struct AttnG {
+    q: GW,
+    k: GW,
+    v: GW,
+    o: GW,
+    qn: u64,
+    kn: u64,
+}
+
+enum MixG {
+    Lin(LinG),
+    Attn(AttnG),
+}
+
+struct PleG {
+    key: GW,
+    value: GW,
+    nk: u64,
+    nq: u64,
+    nc: u64,
+    conv: u64,
+}
+
+/// Routed-expert weights of one layer on the host (mmap views).
+struct ExpertsH {
+    gate: WMat,
+    up: WMat,
+    down: WMat,
+}
+
+struct LayerG {
+    hc_attn: HcG,
+    hc_ffn: HcG,
+    mix: MixG,
+    router: GW,
+    sh_gate: GW,
+    sh_up: GW,
+    sh_down: GW,
+    sh_inp: GW,
+    ple: Option<PleG>,
+    eh: ExpertsH,
+    /// down projection type of this layer's experts (q4_K or q6_K)
+    down_t: WType,
+    /// index into the per-kind state arrays
+    sub: usize,
+}
+
+/// Scratch buffers sized for `cap` tokens per step.
+struct Scratch {
+    cap: usize,
+    emb: u64,
+    pemb: u64,
+    res: u64,
+    xn: u64,
+    li: u64,
+    lo: u64,
+    inj: u64,
+    gate: u64,
+    cur: u64,
+    out: u64,
+    big: u64,  // qkvz / Qf / ple key
+    big2: u64, // conv output / ple G
+    big3: u64, // ple NG
+    ba: u64,
+    decay: u64,
+    beta: u64,
+    o: u64,
+    q: u64,
+    kx: u64,
+    vx: u64,
+    val: u64,
+    logits_r: u64,
+    shg: u64,
+    shgu: u64, // [cap][2*ffs]
+    sha: u64,
+    sh: u64,
+    // expert pairs (cap * topk)
+    gp: u64,
+    up: u64,
+    ap: u64,
+    yp: u64,
+    wg: u64,
+    wu: u64,
+    wd: u64,
+    xrow: u64,
+    prow: u64,
+    g_x: u64,
+    g_c: u64,
+    g_p: u64,
+    cpu_y: u64,
+    cpu_i: u64,
+    q8x: u64,
+    q8a: u64,
+    pidx: u64,
+    pw: u64,
+    // per-entry metadata
+    slot: u64,
+    pos: u64,
+    runs: u64,
+    // head
+    hsel: u64,
+    logits: u64,
+}
+
+pub struct ExpertCache {
+    slot_bytes: usize,
+    gate_off: usize,
+    up_off: usize,
+    down_off: usize,
+    base: u64,
+    /// (layer, expert) -> slot
+    map: Vec<Vec<i32>>,
+    /// slot -> (layer, expert)
+    owner: Vec<(usize, usize)>,
+    /// decayed routing frequency per (layer, expert)
+    freq: Vec<Vec<f32>>,
+    pub hits: u64,
+    pub misses: u64,
+    pub admit_per_step: usize,
+}
+
+pub struct Qwen4Gpu {
+    pub cfg: Config,
+    dev: Dev,
+    _g: Arc<Gguf>,
+    embd: WMat,
+    ple_table: Option<WMat>,
+    layers: Vec<LayerG>,
+    hc_head: HcG,
+    lm_head: GW,
+    inv_freq: u64,
+    // per-slot state
+    cstate: Vec<u64>,
+    sstate: Vec<u64>,
+    kc: Vec<u64>,
+    vc: Vec<u64>,
+    ple_hist: u64,
+    pub pos: Vec<usize>,
+    prev: Vec<Vec<i64>>,
+    pub max_batch: usize,
+    pub max_seq: usize,
+    sc: Scratch,
+    pub cache: ExpertCache,
+    pub prof: [f64; 4],
+    gprof_on: bool,
+    gprof: std::cell::RefCell<[f64; 12]>,
+}
+
+fn wmat(g: &Gguf, name: &str) -> Result<WMat> {
+    let t = g.tensor(name)?;
+    let wt = WType::from_ggml(t.ggml_type).with_context(|| name.to_string())?;
+    let k = t.dims[0] as usize;
+    let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+    Ok(unsafe { WMat::new(wt, k, rows, g.tensor_data(name)?) })
+}
+
+fn vecf(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let w = wmat(g, name)?;
+    let mut v = vec![0f32; w.k * w.rows];
+    for r in 0..w.rows {
+        w.row_f32(r, &mut v[r * w.k..(r + 1) * w.k]);
+    }
+    Ok(v)
+}
+
+impl Qwen4Gpu {
+    /// `cache_gb`: VRAM for the routed-expert cache; `cap`: max tokens per step.
+    pub fn load(g: Arc<Gguf>, ordinal: usize, max_batch: usize, max_seq: usize, cap: usize, cache_gb: f64) -> Result<Self> {
+        let cfg = Config::from_gguf(&g)?;
+        if std::env::var("FT_PREFAULT").map_or(true, |v| v != "0") {
+            let t = std::time::Instant::now();
+            let b = g.prefault();
+            eprintln!("ft-gpu qwen4: prefaulted {:.1} GB of weights into RAM in {:.1}s", b as f64 / 1e9, t.elapsed().as_secs_f64());
+        }
+        let mut dev = Dev::new(ordinal)?;
+        let up_w = |dev: &mut Dev, n: &str| -> Result<GW> { dev.upload_w(&wmat(&g, n)?) };
+        let up_f = |dev: &mut Dev, n: &str| -> Result<u64> { dev.upload(&vecf(&g, n)?) };
+        let hc = |dev: &mut Dev, norm: &str, down: &str, di: &str, up: &str| -> Result<HcG> {
+            let (down, inject) = if !di.is_empty() && g.tensors.contains_key(di) {
+                (dev.upload_w(&wmat(&g, di)?)?, true)
+            } else {
+                (dev.upload_w(&wmat(&g, down)?)?, false)
+            };
+            Ok(HcG { norm: dev.upload(&vecf(&g, norm)?)?, down, up: dev.upload_w(&wmat(&g, up)?)?, inject })
+        };
+        let mut layers = Vec::new();
+        let (mut n_lin, mut n_attn) = (0, 0);
+        for l in 0..cfg.n_layer {
+            let p = |s: &str| format!("blk.{l}.{s}");
+            let (mix, sub) = if cfg.is_attn(l) {
+                n_attn += 1;
+                (
+                    MixG::Attn(AttnG {
+                        q: up_w(&mut dev, &p("attn_q.weight"))?,
+                        k: up_w(&mut dev, &p("attn_k.weight"))?,
+                        v: up_w(&mut dev, &p("attn_v.weight"))?,
+                        o: up_w(&mut dev, &p("attn_output.weight"))?,
+                        qn: up_f(&mut dev, &p("attn_q_norm.weight"))?,
+                        kn: up_f(&mut dev, &p("attn_k_norm.weight"))?,
+                    }),
+                    n_attn - 1,
+                )
+            } else {
+                n_lin += 1;
+                (
+                    MixG::Lin(LinG {
+                        qkvz: up_w(&mut dev, &p("attn_qkv_gate.weight"))?,
+                        ba: up_w(&mut dev, &p("ssm_beta_alpha.weight"))?,
+                        conv: up_f(&mut dev, &p("ssm_conv1d.weight"))?,
+                        dt_bias: up_f(&mut dev, &p("ssm_dt.bias"))?,
+                        a: up_f(&mut dev, &p("ssm_a"))?,
+                        norm: up_f(&mut dev, &p("ssm_norm.weight"))?,
+                        out: up_w(&mut dev, &p("ssm_out.weight"))?,
+                    }),
+                    n_lin - 1,
+                )
+            };
+            let ple = if cfg.ple_layer == Some(l) {
+                Some(PleG {
+                    key: up_w(&mut dev, &p("ple_key.weight"))?,
+                    value: up_w(&mut dev, &p("ple_value.weight"))?,
+                    nk: up_f(&mut dev, &p("ple_norm_key.weight"))?,
+                    nq: up_f(&mut dev, &p("ple_norm_query.weight"))?,
+                    nc: up_f(&mut dev, &p("ple_norm_conv.weight"))?,
+                    conv: up_f(&mut dev, &p("ple_conv1d.weight"))?,
+                })
+            } else {
+                None
+            };
+            let sh_inp_v = vecf(&g, &p("ffn_gate_inp_shexp.weight"))?;
+            let sh_inp = GW { p: dev.upload(&sh_inp_v)?, t: WType::F32, k: cfg.hidden, rows: 1 };
+            let eh = ExpertsH {
+                gate: wmat(&g, &p("ffn_gate_exps.weight"))?,
+                up: wmat(&g, &p("ffn_up_exps.weight"))?,
+                down: wmat(&g, &p("ffn_down_exps.weight"))?,
+            };
+            anyhow::ensure!(eh.gate.t == WType::Q4K && eh.up.t == WType::Q4K, "expert gate/up must be q4_K");
+            anyhow::ensure!(matches!(eh.down.t, WType::Q4K | WType::Q6K), "expert down must be q4_K/q6_K");
+            let down_t = eh.down.t;
+            layers.push(LayerG {
+                hc_attn: hc(&mut dev, &p("hc_attn_norm.weight"), &p("hc_attn_down.weight"), &p("hc_attn_down_inject.weight"), &p("hc_attn_up.weight"))?,
+                hc_ffn: hc(&mut dev, &p("hc_ffn_norm.weight"), &p("hc_ffn_down.weight"), &p("hc_ffn_down_inject.weight"), &p("hc_ffn_up.weight"))?,
+                mix,
+                router: up_w(&mut dev, &p("ffn_gate_inp.weight"))?,
+                sh_gate: up_w(&mut dev, &p("ffn_gate_shexp.weight"))?,
+                sh_up: up_w(&mut dev, &p("ffn_up_shexp.weight"))?,
+                sh_down: up_w(&mut dev, &p("ffn_down_shexp.weight"))?,
+                sh_inp,
+                ple,
+                eh,
+                down_t,
+                sub,
+            });
+        }
+        let hc_head = hc(&mut dev, "output_hc_norm.weight", "output_hc_down.weight", "", "output_hc_up.weight")?;
+        let lm_head = up_w(&mut dev, if g.tensors.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" })?;
+        let inv: Vec<f32> = (0..cfg.n_rot / 2).map(|i| cfg.rope_base.powf(-2.0 * i as f32 / cfg.n_rot as f32)).collect();
+        let inv_freq = dev.upload(&inv)?;
+        let dense_bytes = dev.allocated;
+
+        // per-slot state
+        let cd = 2 * cfg.d_state * cfg.n_kh + cfg.d_inner;
+        let dv = cfg.d_inner / cfg.n_vh;
+        let mut cstate = Vec::new();
+        let mut sstate = Vec::new();
+        for _ in 0..n_lin {
+            cstate.push(dev.alloc(max_batch * (cfg.conv_k - 1) * cd * 4)?);
+            sstate.push(dev.alloc(max_batch * cfg.n_vh * dv * cfg.d_state * 4)?);
+        }
+        let mut kc = Vec::new();
+        let mut vc = Vec::new();
+        for _ in 0..n_attn {
+            kc.push(dev.alloc(max_batch * max_seq * cfg.n_kv * cfg.head_dim * 2)?);
+            vc.push(dev.alloc(max_batch * max_seq * cfg.n_kv * cfg.head_dim * 2)?);
+        }
+        let hcd = cfg.hc * cfg.hidden;
+        let ple_hist_len = (cfg.ple_conv_k.saturating_sub(1)) * cfg.ple_ngram;
+        let ple_hist = dev.alloc(max_batch * ple_hist_len.max(1) * hcd * 4)?;
+
+        // scratch
+        let h = cfg.hidden;
+        let topk = cfg.n_used;
+        let (ff, ffs) = (cfg.n_ff_exp, cfg.n_ff_sh);
+        let qkvz_w = cd + cfg.d_inner;
+        let big_w = qkvz_w.max(2 * cfg.n_head * cfg.head_dim).max(hcd);
+        let f = 4usize;
+        let pc = cap * topk;
+        let mut a = |n: usize| dev.alloc(n * f);
+        let sc = Scratch {
+            cap,
+            emb: a(cap * h)?,
+            pemb: a(cap * h)?,
+            res: a(cap * hcd)?,
+            xn: a(cap * hcd)?,
+            li: a(cap * (cfg.hc_lr + cfg.hc))?,
+            lo: a(cap * cfg.hc_lr)?,
+            inj: a(cap * cfg.hc)?,
+            gate: a(cap * hcd)?,
+            cur: a(cap * h)?,
+            out: a(cap * h)?,
+            big: a(cap * big_w)?,
+            big2: a(cap * cd.max(hcd))?,
+            big3: a(cap * hcd)?,
+            ba: a(cap * 2 * cfg.n_vh)?,
+            decay: a(cap * cfg.n_vh)?,
+            beta: a(cap * cfg.n_vh)?,
+            o: a(cap * cfg.d_inner.max(cfg.n_head * cfg.head_dim))?,
+            q: a(cap * cfg.n_head * cfg.head_dim)?,
+            kx: a(cap * cfg.n_kv * cfg.head_dim)?,
+            vx: a(cap * cfg.n_kv * cfg.head_dim)?,
+            val: a(cap * h)?,
+            logits_r: a(cap * cfg.n_expert)?,
+            shg: a(cap)?,
+            shgu: a(cap * 2 * ffs)?,
+            sha: a(cap * ffs)?,
+            sh: a(cap * h)?,
+            gp: a(pc * ff)?,
+            up: a(pc * ff)?,
+            ap: a(pc * ff)?,
+            yp: a(pc * h)?,
+            wg: a(pc * 2)?,
+            wu: a(pc * 2)?,
+            wd: a(pc * 2)?,
+            xrow: a(pc)?,
+            prow: a(pc)?,
+            g_x: a(8 * pc)?,
+            g_c: a(8 * pc)?,
+            g_p: a(8 * pc)?,
+            cpu_y: a(pc * h)?,
+            cpu_i: a(pc)?,
+            q8x: a(cap * h / 32 * crate::Q8B / 4 + 64)?,
+            q8a: a(pc * ff / 32 * crate::Q8B / 4 + 64)?,
+            pidx: a(pc)?,
+            pw: a(pc)?,
+            slot: a(cap)?,
+            pos: a(cap)?,
+            runs: a(3 * cap)?,
+            hsel: a(32 * hcd)?,
+            logits: a(32 * cfg.vocab)?,
+        };
+
+        // routed-expert cache
+        let e0 = &layers[0].eh;
+        let gate_b = e0.gate.row_bytes() * ff;
+        let down_b = layers.iter().map(|l| l.eh.down.row_bytes() * h).max().unwrap();
+        let slot_bytes = (2 * gate_b + down_b + 255) / 256 * 256;
+        let n_slots = ((cache_gb * 1e9) as usize / slot_bytes).min(cfg.n_layer * cfg.n_expert);
+        let base = dev.alloc(n_slots * slot_bytes)?;
+        let cache = ExpertCache {
+            slot_bytes,
+            gate_off: 0,
+            up_off: gate_b,
+            down_off: 2 * gate_b,
+            base,
+            map: vec![vec![-1; cfg.n_expert]; cfg.n_layer],
+            owner: Vec::with_capacity(n_slots),
+            freq: vec![vec![0.0; cfg.n_expert]; cfg.n_layer],
+            hits: 0,
+            misses: 0,
+            admit_per_step: 4,
+        };
+        let embd = wmat(&g, "token_embd.weight")?;
+        let ple_table = if cfg.ple_layer.is_some() { Some(wmat(&g, "per_layer_token_embd.weight")?) } else { None };
+        let mut m = Self {
+            dev,
+            _g: g.clone(),
+            embd,
+            ple_table,
+            layers,
+            hc_head,
+            lm_head,
+            inv_freq,
+            cstate,
+            sstate,
+            kc,
+            vc,
+            ple_hist,
+            pos: vec![0; max_batch],
+            prev: vec![vec![-1; cfg.ple_ngram.saturating_sub(1)]; max_batch],
+            max_batch,
+            max_seq,
+            sc,
+            cache,
+            prof: [0.0; 4],
+            gprof_on: std::env::var("FT_GPROF").map_or(false, |v| v == "1"),
+            gprof: Default::default(),
+            cfg,
+        };
+        // initial fill: an even share of every layer (round-robin over experts)
+        let per_layer = n_slots / m.cfg.n_layer;
+        let mut s = 0;
+        for l in 0..m.cfg.n_layer {
+            for e in 0..per_layer {
+                m.place(s, l, e)?;
+                s += 1;
+            }
+        }
+        let mut l = 0;
+        while s < n_slots {
+            m.place(s, l, per_layer)?;
+            s += 1;
+            l += 1;
+        }
+        m.dev.sync()?;
+        eprintln!(
+            "ft-gpu qwen4: dense {:.2} GB, expert cache {} slots x {:.2} MB = {:.2} GB ({:.0}% of experts), total VRAM {:.2} GB",
+            dense_bytes as f64 / 1e9,
+            n_slots,
+            slot_bytes as f64 / 1e6,
+            (n_slots * slot_bytes) as f64 / 1e9,
+            100.0 * n_slots as f64 / (m.cfg.n_layer * m.cfg.n_expert) as f64,
+            m.dev.allocated as f64 / 1e9
+        );
+        Ok(m)
+    }
+
+    /// Copy expert (l, e) into cache slot s (evicting its owner).
+    fn place(&mut self, s: usize, l: usize, e: usize) -> Result<()> {
+        let c = &mut self.cache;
+        if s < c.owner.len() {
+            let (ol, oe) = c.owner[s];
+            c.map[ol][oe] = -1;
+            c.owner[s] = (l, e);
+        } else {
+            c.owner.push((l, e));
+        }
+        c.map[l][e] = s as i32;
+        let (ff, h) = (self.cfg.n_ff_exp, self.cfg.hidden);
+        let eh = &self.layers[l].eh;
+        let dst = c.base + (s * c.slot_bytes) as u64;
+        self.dev.htod(dst + c.gate_off as u64, eh.gate.rows_view(e * ff, ff).data())?;
+        self.dev.htod(dst + c.up_off as u64, eh.up.rows_view(e * ff, ff).data())?;
+        self.dev.htod(dst + c.down_off as u64, eh.down.rows_view(e * h, h).data())?;
+        Ok(())
+    }
+
+    /// Between steps: swap in the hottest uncached experts for the coldest
+    /// cached ones (bounded per step so admission never stalls decoding).
+    fn rebalance(&mut self) -> Result<()> {
+        let n = self.cache.admit_per_step;
+        if n == 0 || self.cache.owner.is_empty() {
+            return Ok(());
+        }
+        let mut hot: Vec<(f32, usize, usize)> = Vec::new();
+        for (l, fr) in self.cache.freq.iter().enumerate() {
+            for (e, &f) in fr.iter().enumerate() {
+                if self.cache.map[l][e] < 0 && f > 0.0 {
+                    hot.push((f, l, e));
+                }
+            }
+        }
+        if hot.is_empty() {
+            return Ok(());
+        }
+        hot.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        let mut cold: Vec<(f32, usize)> =
+            self.cache.owner.iter().enumerate().map(|(s, &(l, e))| (self.cache.freq[l][e], s)).collect();
+        cold.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        for i in 0..n.min(hot.len()).min(cold.len()) {
+            let (fh, l, e) = hot[i];
+            let (fc, s) = cold[i];
+            if fh <= fc * 1.25 + 1e-3 {
+                break;
+            }
+            self.place(s, l, e)?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_slot(&mut self, s: usize) -> Result<()> {
+        self.pos[s] = 0;
+        self.prev[s].fill(-1);
+        let c = &self.cfg;
+        let cd = 2 * c.d_state * c.n_kh + c.d_inner;
+        let dv = c.d_inner / c.n_vh;
+        let zero = |dev: &Dev, p: u64, bytes: usize| -> Result<()> {
+            let z = vec![0u8; bytes];
+            dev.htod(p, &z)
+        };
+        for &p in &self.cstate {
+            let b = (c.conv_k - 1) * cd * 4;
+            zero(&self.dev, p + (s * b) as u64, b)?;
+        }
+        for &p in &self.sstate {
+            let b = c.n_vh * dv * c.d_state * 4;
+            zero(&self.dev, p + (s * b) as u64, b)?;
+        }
+        let hl = (c.ple_conv_k.saturating_sub(1)) * c.ple_ngram;
+        let b = hl.max(1) * c.hc * c.hidden * 4;
+        zero(&self.dev, self.ple_hist + (s * b) as u64, b)?;
+        self.dev.sync()
+    }
+
+    fn ple_rows(&self, tok: u32, prev: &[i64]) -> Vec<usize> {
+        let c = &self.cfg;
+        let n_gram = c.ple_ngram;
+        let mut ctx = vec![tok as i64; n_gram];
+        let mut cut = false;
+        for s in 1..n_gram {
+            let t = if cut { -1 } else { prev[s - 1] };
+            cut = cut || t < 0 || t == c.ple_eos;
+            ctx[s] = if cut { c.ple_eos } else { t };
+        }
+        let nh = (n_gram - 1) * c.ple_per_gram;
+        let mut rows = vec![0usize; nh];
+        for n in 2..=n_gram {
+            let mut mixed = (ctx[0] as u64).wrapping_mul(c.ple_mult[0]);
+            for j in 1..n {
+                mixed ^= (ctx[j] as u64).wrapping_mul(c.ple_mult[j]);
+            }
+            let base = (n - 2) * c.ple_per_gram;
+            for gi in 0..c.ple_per_gram {
+                let hh = base + gi;
+                rows[hh] = (mixed % c.ple_voc[hh] + c.ple_off[hh]) as usize;
+            }
+        }
+        rows
+    }
+
+    /// HC mix of `n` residual rows at `res` -> cur [n][h] (and inj [n][hc]).
+    fn hc_mix(&self, w: &HcG, res: u64, n: usize, cur: u64) -> Result<()> {
+        let c = &self.cfg;
+        let s = &self.sc;
+        let (h, hc, lr) = (c.hidden, c.hc, c.hc_lr);
+        let hcd = hc * h;
+        let d = &self.dev;
+        d.launch("rmsnorm_g", ((n * hc) as u32, 1, 1), 256, &[A::P(res), A::I(h as i32), A::P(w.norm), A::P(s.xn), A::I(h as i32), A::I(h as i32), A::I(hc as i32), A::F(c.eps)])?;
+        let ldli = w.down.rows;
+        d.mm(&w.down, s.xn, hcd, s.li, ldli, n, false)?;
+        d.launch("hc_lo", (n as u32, 1, 1), 256, &[A::P(s.li), A::I(ldli as i32), A::P(s.lo), A::P(s.inj), A::I(lr as i32), A::I(hc as i32), A::I(w.inject as i32), A::I(n as i32)])?;
+        d.mm(&w.up, s.lo, lr, s.gate, hcd, n, false)?;
+        d.launch("hc_mean", (n as u32, 1, 1), 256, &[A::P(s.xn), A::P(s.gate), A::P(cur), A::I(h as i32), A::I(hc as i32)])
+    }
+
+    /// One step over `entries` = (slot, token) — decode batch and/or prefill
+    /// chunks (a slot's entries consecutive, in position order). Returns
+    /// logits for entries with `want` set.
+    pub fn forward(&mut self, entries: &[(usize, u32)], want: &[bool]) -> Result<Vec<Vec<f32>>> {
+        let n = entries.len();
+        anyhow::ensure!(n <= self.sc.cap, "step of {n} tokens exceeds capacity {}", self.sc.cap);
+        let t_all = std::time::Instant::now();
+        let mut tg = std::time::Instant::now();
+        let c = self.cfg.clone();
+        let (h, hc) = (c.hidden, c.hc);
+        let hcd = h * hc;
+        // positions, runs
+        let mut pos = Vec::with_capacity(n);
+        let mut next = self.pos.clone();
+        for &(s, _) in entries {
+            anyhow::ensure!(next[s] < self.max_seq, "sequence exceeds max_seq {}", self.max_seq);
+            pos.push(next[s] as i32);
+            next[s] += 1;
+        }
+        let mut runs: Vec<i32> = Vec::new();
+        for (i, &(s, _)) in entries.iter().enumerate() {
+            let nr = runs.len();
+            if nr >= 3 && runs[nr - 3] == s as i32 {
+                runs[nr - 1] += 1;
+            } else {
+                runs.extend_from_slice(&[s as i32, i as i32, 1]);
+            }
+        }
+        let n_runs = runs.len() / 3;
+        let slots: Vec<i32> = entries.iter().map(|&(s, _)| s as i32).collect();
+        // host-side gathers: token embeddings and PLE rows
+        let emb: Vec<f32> = entries
+            .par_iter()
+            .flat_map_iter(|&(_, t)| {
+                let mut v = vec![0f32; h];
+                self.embd.row_f32(t as usize, &mut v);
+                v
+            })
+            .collect();
+        let d = &self.dev;
+        let s = &self.sc;
+        d.put(s.emb, &emb)?;
+        d.put(s.slot, &slots)?;
+        d.put(s.pos, &pos)?;
+        d.put(s.runs, &runs)?;
+        if let Some(tab) = &self.ple_table {
+            let mut prev = self.prev.clone();
+            let mut rows = Vec::with_capacity(n);
+            for &(sl, t) in entries {
+                rows.push(self.ple_rows(t, &prev[sl]));
+                let pv = &mut prev[sl];
+                pv.rotate_right(1);
+                if !pv.is_empty() {
+                    pv[0] = t as i64;
+                }
+            }
+            self.prev = prev;
+            let dd = c.ple_dim;
+            let pe: Vec<f32> = rows
+                .par_iter()
+                .flat_map_iter(|r| {
+                    let mut e = vec![0f32; r.len() * dd];
+                    for (hh, &ri) in r.iter().enumerate() {
+                        tab.row_f32(ri, &mut e[hh * dd..(hh + 1) * dd]);
+                    }
+                    e
+                })
+                .collect();
+            self.dev.put(self.sc.pemb, &pe)?;
+        }
+        let d = &self.dev;
+        let s = &self.sc;
+        d.launch("hc_init", (n as u32, 1, 1), 256, &[A::P(s.emb), A::P(s.res), A::I(h as i32), A::I(hc as i32), A::I(n as i32)])?;
+
+        let mut host_cur = vec![0f32; n * h];
+        let mut host_logits = vec![0f32; n * c.n_expert];
+        for li in 0..c.n_layer {
+            let lw = &self.layers[li];
+            let d = &self.dev;
+            let s = &self.sc;
+            if let Some(p) = &lw.ple {
+                d.mm(&p.key, s.pemb, h, s.big, hcd, n, false)?;
+                d.mm(&p.value, s.pemb, h, s.val, h, n, false)?;
+                d.launch("ple_gate", (n as u32, 1, 1), 1024, &[A::P(s.big), A::P(s.res), A::P(s.val), A::P(p.nk), A::P(p.nq), A::P(p.nc), A::P(s.big2), A::P(s.big3), A::I(h as i32), A::I(hc as i32), A::F(c.eps)])?;
+                d.launch("ple_conv", (hcd.div_ceil(256) as u32, n_runs as u32, 1), 256, &[A::P(s.big3), A::P(s.big2), A::P(s.res), A::P(s.runs), A::P(self.ple_hist), A::I(hcd as i32), A::P(p.conv), A::I(c.ple_conv_k as i32), A::I(c.ple_ngram as i32)])?;
+            }
+            // ---- token mixer
+            self.mark(0, &mut tg);
+            self.hc_mix(&lw.hc_attn, s.res, n, s.cur)?;
+            self.mark(1, &mut tg);
+            match &lw.mix {
+                MixG::Lin(w) => self.linear_attn(w, lw.sub, n, n_runs)?,
+                MixG::Attn(w) => self.full_attn(w, lw.sub, n)?,
+            }
+            d.launch("hc_combine", (n as u32, 1, 1), 256, &[A::P(s.res), A::P(s.out), A::P(s.inj), A::I(h as i32), A::I(hc as i32)])?;
+            // ---- MoE
+            self.mark(if matches!(lw.mix, MixG::Lin(_)) { 2 } else { 3 }, &mut tg);
+            self.hc_mix(&lw.hc_ffn, s.res, n, s.cur)?;
+            self.mark(4, &mut tg);
+            let t_moe = std::time::Instant::now();
+            d.mm(&lw.router, s.cur, h, s.logits_r, c.n_expert, n, false)?;
+            let st_l = d.get(s.logits_r, n * c.n_expert * 4)?;
+            let st_c = d.get(s.cur, n * h * 4)?;
+            // shared expert (queued; runs while the host routes)
+            let ffs = c.n_ff_sh;
+            d.mm(&lw.sh_inp, s.cur, h, s.shg, 1, n, false)?;
+            d.mm(&lw.sh_gate, s.cur, h, s.shgu, 2 * ffs, n, false)?;
+            d.mm(&lw.sh_up, s.cur, h, s.shgu + (ffs * 4) as u64, 2 * ffs, n, false)?;
+            d.launch("swiglu", (n as u32, 1, 1), 256, &[A::P(s.shgu), A::P(s.shgu + (ffs * 4) as u64), A::I((2 * ffs) as i32), A::P(s.sha), A::I(ffs as i32), A::I(ffs as i32)])?;
+            d.mm(&lw.sh_down, s.sha, ffs, s.sh, h, n, false)?;
+            d.sync()?;
+            st_l.copy_to(&mut host_logits[..n * c.n_expert]);
+            st_c.copy_to(&mut host_cur[..n * h]);
+            self.prof[1] += t_moe.elapsed().as_secs_f64();
+            self.mark(5, &mut tg);
+            self.moe(li, n, &host_logits, &host_cur)?;
+            tg = std::time::Instant::now();
+            let d = &self.dev;
+            let s = &self.sc;
+            d.launch("hc_combine", (n as u32, 1, 1), 256, &[A::P(s.res), A::P(s.out), A::P(s.inj), A::I(h as i32), A::I(hc as i32)])?;
+        }
+        for (i, &(sl, _)) in entries.iter().enumerate() {
+            self.pos[sl] = self.pos[sl].max(pos[i] as usize + 1);
+        }
+        // ---- head on the wanted rows, 32 at a time
+        self.mark(4, &mut tg);
+        let sel: Vec<i32> = (0..n).filter(|&i| want[i]).map(|i| i as i32).collect();
+        let mut out = Vec::with_capacity(sel.len());
+        for grp in sel.chunks(32) {
+            let m = grp.len();
+            let d = &self.dev;
+            let s = &self.sc;
+            d.put(s.xrow, grp)?;
+            d.launch("gather_rows_f32", (m as u32, 1, 1), 256, &[A::P(s.res), A::P(s.xrow), A::P(s.hsel), A::I(hcd as i32)])?;
+            self.hc_mix(&self.hc_head, s.hsel, m, s.cur)?;
+            d.mm(&self.lm_head, s.cur, h, s.logits, c.vocab, m, false)?;
+            let mut buf = vec![0f32; m * c.vocab];
+            d.dtoh(s.logits, &mut buf)?;
+            d.sync()?;
+            for r in buf.chunks(c.vocab) {
+                out.push(r.to_vec());
+            }
+        }
+        self.dev.sync()?;
+        self.mark(10, &mut tg);
+        self.rebalance()?;
+        self.mark(11, &mut tg);
+        self.prof[0] += t_all.elapsed().as_secs_f64();
+        Ok(out)
+    }
+
+    fn linear_attn(&self, w: &LinG, li: usize, n: usize, n_runs: usize) -> Result<()> {
+        let c = &self.cfg;
+        let d = &self.dev;
+        let s = &self.sc;
+        let cd = 2 * c.d_state * c.n_kh + c.d_inner;
+        let qw = cd + c.d_inner;
+        d.mm(&w.qkvz, s.cur, c.hidden, s.big, qw, n, false)?;
+        d.mm(&w.ba, s.cur, c.hidden, s.ba, 2 * c.n_vh, n, false)?;
+        d.launch("gdn_conv", (cd.div_ceil(256) as u32, n_runs as u32, 1), 256, &[A::P(s.big), A::I(qw as i32), A::P(s.runs), A::P(self.cstate[li]), A::I(cd as i32), A::P(w.conv), A::I(c.conv_k as i32), A::P(s.big2)])?;
+        d.launch("gdn_prep", (n as u32, 1, 1), 128, &[A::P(s.big2), A::I(cd as i32), A::I(c.n_kh as i32), A::I(c.d_state as i32), A::P(s.ba), A::I((2 * c.n_vh) as i32), A::I(c.n_vh as i32), A::P(w.dt_bias), A::P(w.a), A::P(s.decay), A::P(s.beta), A::F(c.eps)])?;
+        anyhow::ensure!(c.d_state == 128 && c.d_inner / c.n_vh == 128, "gdn kernel is specialised for 128x128 heads");
+        d.launch("gdn_rec_w", ((n_runs * c.n_vh) as u32, 1, 1), 512, &[A::P(s.big2), A::I(cd as i32), A::P(s.runs), A::P(self.sstate[li]), A::I(c.n_kh as i32), A::I(c.n_vh as i32), A::P(s.decay), A::P(s.beta), A::P(s.big + (cd * 4) as u64), A::I(qw as i32), A::P(w.norm), A::F(c.eps), A::P(s.o)])?;
+        d.mm(&w.out, s.o, c.d_inner, s.out, c.hidden, n, false)
+    }
+
+    fn full_attn(&self, w: &AttnG, ai: usize, n: usize) -> Result<()> {
+        let c = &self.cfg;
+        let d = &self.dev;
+        let s = &self.sc;
+        let (nh, nkv, hd) = (c.n_head, c.n_kv, c.head_dim);
+        let ldq = 2 * nh * hd;
+        d.mm(&w.q, s.cur, c.hidden, s.big, ldq, n, false)?;
+        d.mm(&w.k, s.cur, c.hidden, s.kx, nkv * hd, n, false)?;
+        d.mm(&w.v, s.cur, c.hidden, s.vx, nkv * hd, n, false)?;
+        anyhow::ensure!(hd == 256, "attention kernels assume head_dim 256");
+        d.launch("attn_prep", (n as u32, nh as u32, 1), hd as u32, &[A::P(s.big), A::I(ldq as i32), A::P(s.kx), A::P(s.vx), A::I((nkv * hd) as i32), A::P(s.slot), A::P(s.pos), A::P(w.qn), A::P(w.kn), A::P(self.inv_freq), A::I(c.n_rot as i32), A::I(nh as i32), A::I(nkv as i32), A::I(hd as i32), A::F(c.eps), A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::I(self.max_seq as i32)])?;
+        d.launch("attn_fwd", (n as u32, nh as u32, 1), 256, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(nh as i32), A::I(nkv as i32), A::I(hd as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o)])?;
+        d.mm(&w.o, s.o, nh * hd, s.out, c.hidden, n, false)
+    }
+
+    /// Route, run cached experts on the GPU and the rest on the CPU, reduce
+    /// with the shared expert into `out`.
+    fn moe(&mut self, li: usize, n: usize, logits: &[f32], cur: &[f32]) -> Result<()> {
+        let c = self.cfg.clone();
+        let (h, ff, topk, ne) = (c.hidden, c.n_ff_exp, c.n_used, c.n_expert);
+        // routing: softmax top-k, normalized
+        let mut tg = std::time::Instant::now();
+        let routes: Vec<Vec<(usize, f32)>> = (0..n)
+            .into_par_iter()
+            .map(|t| {
+                let l = &logits[t * ne..(t + 1) * ne];
+                let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let p: Vec<f32> = l.iter().map(|&x| (x - mx).exp()).collect();
+                let mut idx: Vec<usize> = (0..ne).collect();
+                idx.select_nth_unstable_by(topk - 1, |&a, &b| p[b].partial_cmp(&p[a]).unwrap());
+                let sum: f32 = idx[..topk].iter().map(|&j| p[j]).sum();
+                idx[..topk].iter().map(|&j| (j, p[j] / sum)).collect()
+            })
+            .collect();
+        let decay = 0.995f32;
+        {
+            let fr = &mut self.cache.freq[li];
+            fr.iter_mut().for_each(|f| *f *= decay.powi(n as i32));
+            for r in &routes {
+                for &(e, _) in r {
+                    fr[e] += 1.0;
+                }
+            }
+        }
+        // pairs p = t*topk + k
+        let base = self.cache.base;
+        let sb = self.cache.slot_bytes as u64;
+        let (go, uo, dof) = (self.cache.gate_off as u64, self.cache.up_off as u64, self.cache.down_off as u64);
+        let mut cpu: Vec<(usize, usize, usize)> = Vec::new(); // (pair, token, expert)
+        let mut pidx = vec![0i32; n * topk];
+        let mut pw = vec![0f32; n * topk];
+        // cached experts: expert-major groups of up to 8 (token, pair) each
+        let mut by_e: Vec<Vec<(i32, i32)>> = vec![Vec::new(); ne];
+        let mut ngpu = 0usize;
+        for (t, r) in routes.iter().enumerate() {
+            for (k, &(e, w)) in r.iter().enumerate() {
+                let p = t * topk + k;
+                pidx[p] = p as i32;
+                pw[p] = w;
+                if self.cache.map[li][e] >= 0 {
+                    by_e[e].push((t as i32, p as i32));
+                    ngpu += 1;
+                } else {
+                    cpu.push((p, t, e));
+                }
+            }
+        }
+        self.cache.hits += ngpu as u64;
+        self.cache.misses += cpu.len() as u64;
+        let (mut wg, mut wu, mut wd) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut gx, mut gc, mut gpo) = (Vec::new(), Vec::new(), Vec::new());
+        let mut c = 0i32; // compacted activation row
+        for (e, v) in by_e.iter().enumerate() {
+            if v.is_empty() {
+                continue;
+            }
+            let b = base + self.cache.map[li][e] as u64 * sb;
+            for chunk in v.chunks(8) {
+                wg.push(b + go);
+                wu.push(b + uo);
+                wd.push(b + dof);
+                for j in 0..8 {
+                    if let Some(&(t, p)) = chunk.get(j) {
+                        gx.push(t);
+                        gc.push(c);
+                        gpo.push(p);
+                        c += 1;
+                    } else {
+                        gx.push(-1);
+                        gc.push(-1);
+                        gpo.push(-1);
+                    }
+                }
+            }
+        }
+        let ng = wg.len();
+        self.mark(6, &mut tg);
+        let d = &self.dev;
+        let s = &self.sc;
+        if ng > 0 {
+            d.put(s.wg, &wg)?;
+            d.put(s.wu, &wu)?;
+            d.put(s.wd, &wd)?;
+            d.put(s.g_x, &gx)?;
+            d.put(s.g_c, &gc)?;
+            d.put(s.g_p, &gpo)?;
+            let grid = (ff.div_ceil(4) as u32, ng as u32, 1);
+            d.quant(s.cur, h, n, h, s.q8x)?;
+            d.launch("grpq_q4k", grid, 128, &[A::P(s.wg), A::P(s.g_x), A::P(s.g_c), A::P(s.q8x), A::P(s.gp), A::I(ff as i32), A::I(h as i32), A::I(ff as i32)])?;
+            d.launch("grpq_q4k", grid, 128, &[A::P(s.wu), A::P(s.g_x), A::P(s.g_c), A::P(s.q8x), A::P(s.up), A::I(ff as i32), A::I(h as i32), A::I(ff as i32)])?;
+            d.launch("swiglu", (c as u32, 1, 1), 256, &[A::P(s.gp), A::P(s.up), A::I(ff as i32), A::P(s.ap), A::I(ff as i32), A::I(ff as i32)])?;
+            d.quant(s.ap, ff, c as usize, ff, s.q8a)?;
+            // down: activation row c -> output row p (the pair) of yp
+            let dn = if self.layers[li].down_t == WType::Q6K { "grpq_q6k" } else { "grpq_q4k" };
+            d.launch(dn, (h.div_ceil(4) as u32, ng as u32, 1), 128, &[A::P(s.wd), A::P(s.g_c), A::P(s.g_p), A::P(s.q8a), A::P(s.yp), A::I(h as i32), A::I(ff as i32), A::I(h as i32)])?;
+        }
+        self.mark(7, &mut tg);
+        // CPU experts (overlapping the GPU work queued above)
+        let t_cpu = std::time::Instant::now();
+        if !cpu.is_empty() {
+            let eh = &self.layers[li].eh;
+            let xq: Vec<QAct> = (0..n).into_par_iter().map(|t| QAct::quantize(&cur[t * h..(t + 1) * h])).collect();
+            let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
+            for &(p, t, e) in &cpu {
+                by_e.entry(e).or_default().push((p, t));
+            }
+            let es: Vec<(usize, Vec<(usize, usize)>)> = by_e.into_iter().collect();
+            let mut jobs: Vec<(WMat, Vec<&QAct>)> = Vec::with_capacity(2 * es.len());
+            for (e, v) in &es {
+                let xs: Vec<&QAct> = v.iter().map(|&(_, t)| &xq[t]).collect();
+                jobs.push((eh.gate.rows_view(e * ff, ff), xs.clone()));
+                jobs.push((eh.up.rows_view(e * ff, ff), xs));
+            }
+            let mut gu: Vec<Vec<Vec<f32>>> = vec![Vec::new(); jobs.len()];
+            ft_cpu::matmul_multi(&jobs, &mut gu);
+            let acts: Vec<Vec<QAct>> = (0..es.len())
+                .into_par_iter()
+                .map(|j| {
+                    gu[2 * j]
+                        .iter()
+                        .zip(&gu[2 * j + 1])
+                        .map(|(g, u)| {
+                            let a: Vec<f32> = g.iter().zip(u).map(|(&g, &u)| g / (1.0 + (-g).exp()) * u).collect();
+                            QAct::quantize(&a)
+                        })
+                        .collect()
+                })
+                .collect();
+            let jobs: Vec<(WMat, Vec<&QAct>)> =
+                es.iter().zip(&acts).map(|((e, _), a)| (eh.down.rows_view(e * h, h), a.iter().collect())).collect();
+            let mut ys: Vec<Vec<Vec<f32>>> = vec![Vec::new(); jobs.len()];
+            ft_cpu::matmul_multi(&jobs, &mut ys);
+            // one packed upload, scattered to the pair rows on the device
+            let mut rows = Vec::with_capacity(cpu.len() * h);
+            let mut idx = Vec::with_capacity(cpu.len());
+            for ((_, v), y) in es.iter().zip(&ys) {
+                for (k, &(p, _)) in v.iter().enumerate() {
+                    rows.extend_from_slice(&y[k]);
+                    idx.push(p as i32);
+                }
+            }
+            self.dev.put(self.sc.cpu_y, &rows)?;
+            self.dev.put(self.sc.cpu_i, &idx)?;
+            self.dev.launch("scatter_rows_f32", (idx.len() as u32, 1, 1), 256, &[A::P(self.sc.cpu_y), A::P(self.sc.cpu_i), A::P(self.sc.yp), A::I(h as i32)])?;
+        }
+        self.prof[2] += t_cpu.elapsed().as_secs_f64();
+        self.mark(8, &mut tg);
+        let d = &self.dev;
+        let s = &self.sc;
+        d.put(s.pidx, &pidx)?;
+        d.put(s.pw, &pw)?;
+        d.launch("moe_reduce", (n as u32, 1, 1), 256, &[A::P(s.sh), A::P(s.shg), A::P(s.yp), A::P(s.pidx), A::P(s.pw), A::P(s.out), A::I(h as i32), A::I(topk as i32)])?;
+        d.sync()?;
+        self.mark(9, &mut tg);
+        Ok(())
+    }
+
+    /// FT_GPROF=1: sync and charge the elapsed time since `t` to bucket `i`.
+    fn mark(&self, i: usize, t: &mut std::time::Instant) {
+        if self.gprof_on {
+            let _ = self.dev.sync();
+            self.gprof.borrow_mut()[i] += t.elapsed().as_secs_f64();
+            *t = std::time::Instant::now();
+        }
+    }
+
+    pub fn report(&self) -> String {
+        let c = &self.cache;
+        let tot = (c.hits + c.misses).max(1);
+        format!(
+            "forward {:.2}s  moe-sync {:.2}s  cpu-experts {:.2}s  hit-rate {:.1}% ({} hits / {} misses)",
+            self.prof[0],
+            self.prof[1],
+            self.prof[2],
+            100.0 * c.hits as f64 / tot as f64,
+            c.hits,
+            c.misses
+        ) + &if self.gprof_on {
+            const N: [&str; 12] = ["prep", "hcmix-attn", "deltanet", "attention", "combine+hcmix-ffn", "router+shared", "route-host", "gpu-experts", "cpu-experts", "upload+reduce", "head", "rebalance"];
+            let g = self.gprof.borrow();
+            format!("\n  gprof: {}", N.iter().zip(g.iter()).map(|(n, v)| format!("{n} {:.0}ms", v * 1e3)).collect::<Vec<_>>().join(" | "))
+        } else {
+            String::new()
+        }
+    }
+}

@@ -34,6 +34,7 @@ impl Codec for ft_llm::bpe::BpeTokenizer {
 
 pub struct ChatTemplate {
     env: minijinja::Environment<'static>,
+    off_word: &'static str,
 }
 
 fn raise_exception(msg: String) -> std::result::Result<String, minijinja::Error> {
@@ -61,8 +62,10 @@ impl ChatTemplate {
             "2026-11-27".to_string()
         });
         env.add_filter("tojson", py_tojson);
+        // how the template spells "no reasoning": Qwen4 uses 'off', Inkling 'none'
+        let off_word = if src.contains("'off'") { "off" } else { "none" };
         env.add_template_owned("chat", src)?;
-        Ok(Self { env })
+        Ok(Self { env, off_word })
     }
     pub fn render(
         &self,
@@ -82,7 +85,11 @@ impl ChatTemplate {
             "eos_token": codec.eos_text(),
         });
         if let Some(e) = reasoning_effort {
-            ctx["reasoning_effort"] = e.clone();
+            // the OpenAI-style "none" / "off" map onto the template's own word
+            ctx["reasoning_effort"] = match e.as_str() {
+                Some("none") | Some("off") => json!(self.off_word),
+                _ => e.clone(),
+            };
         }
         Ok(t.render(minijinja::Value::from_serialize(&ctx))?)
     }

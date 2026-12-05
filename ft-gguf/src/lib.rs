@@ -234,6 +234,37 @@ impl Gguf {
         let _ = self.mmap.advise(memmap2::Advice::WillNeed);
     }
 
+    /// Fault the whole mapping into the page cache now (parallel 1 MiB
+    /// sequential reads), so random-access tensors — embedding tables, CPU-
+    /// side experts — never page in from disk mid-request. Returns bytes.
+    pub fn prefault(&self) -> usize {
+        self.advise_willneed();
+        let m: &[u8] = &self.mmap;
+        let chunk = 1 << 20;
+        let n = m.len().div_ceil(chunk);
+        let threads = std::thread::available_parallelism().map_or(4, |v| v.get()).min(16);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    let mut acc = 0u8;
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let c = &m[i * chunk..((i + 1) * chunk).min(m.len())];
+                        for p in c.iter().step_by(4096) {
+                            acc ^= *p;
+                        }
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        m.len()
+    }
+
     pub fn tensor_data(&self, name: &str) -> Result<&[u8]> {
         let t = self.tensor(name)?;
         let a = self.data_start + t.offset as usize;

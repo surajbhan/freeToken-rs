@@ -1,0 +1,12 @@
+[package]
+name = "ft-gpu"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cudarc.workspace = true
+anyhow.workspace = true
+rayon.workspace = true
+ft-cpu = { path = "../ft-cpu" }
+ft-gguf = { path = "../ft-gguf" }
+ft-llm = { path = "../ft-llm" }

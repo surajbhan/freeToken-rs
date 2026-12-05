@@ -7,13 +7,14 @@ description = "OpenAI-compatible inference server for freeToken-rs engines"
 [features]
 default = []
 # GPU MoE-offload engine (Gemma-4) — needs nvcc at build time
-cuda = ["dep:ft-model", "dep:cudarc"]
+cuda = ["dep:ft-model", "dep:cudarc", "dep:ft-gpu"]
 
 [dependencies]
 ft-cpu = { path = "../ft-cpu" }
 ft-gguf = { path = "../ft-gguf" }
 ft-llm = { path = "../ft-llm" }
 ft-model = { path = "../ft-model", optional = true }
+ft-gpu = { path = "../ft-gpu", optional = true }
 cudarc = { workspace = true, optional = true }
 anyhow.workspace = true
 rayon.workspace = true

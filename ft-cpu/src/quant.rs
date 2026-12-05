@@ -12,6 +12,8 @@ pub enum WType {
     BF16,
     Q4_0,
     Q4_1,
+    /// 32-element blocks: f16 d, u32 high bits, 16 bytes of low nibbles (row gathers only)
+    Q5_0,
     Q8_0,
     Q4K,
     Q5K,
@@ -50,6 +52,7 @@ impl WType {
             30 => WType::BF16,
             2 => WType::Q4_0,
             3 => WType::Q4_1,
+            6 => WType::Q5_0,
             8 => WType::Q8_0,
             12 => WType::Q4K,
             13 => WType::Q5K,
@@ -65,6 +68,7 @@ impl WType {
             WType::F16 | WType::BF16 => (1, 2),
             WType::Q4_0 => (32, 18),
             WType::Q4_1 => (32, 20),
+            WType::Q5_0 => (32, 22),
             WType::Q8_0 => (32, 34),
             WType::Q4K => (256, 144),
             WType::Q5K => (256, 176),
@@ -127,6 +131,20 @@ pub fn dequant_row(t: WType, row: &[u8], out: &mut [f32]) {
                     let q = blk[2 + l];
                     out[b * 32 + l] = d * ((q & 0xF) as f32 - 8.0);
                     out[b * 32 + l + 16] = d * ((q >> 4) as f32 - 8.0);
+                }
+            }
+        }
+        WType::Q5_0 => {
+            for b in 0..k / 32 {
+                let blk = &row[b * 22..];
+                let d = rd_f16(blk, 0);
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                for j in 0..16 {
+                    let q = blk[6 + j];
+                    let h0 = (((qh >> j) << 4) & 0x10) as u8;
+                    let h1 = ((qh >> (j + 12)) & 0x10) as u8;
+                    out[b * 32 + j] = d * (((q & 0xF) | h0) as f32 - 16.0);
+                    out[b * 32 + j + 16] = d * (((q >> 4) | h1) as f32 - 16.0);
                 }
             }
         }

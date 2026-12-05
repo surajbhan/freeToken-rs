@@ -228,6 +228,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ft-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cudarc",
+ "ft-cpu",
+ "ft-gguf",
+ "ft-llm",
+ "rayon",
+]
+
+[[package]]
 name = "ft-llm"
 version = "0.1.0"
 dependencies = [
@@ -266,6 +278,7 @@ dependencies = [
  "cudarc",
  "ft-cpu",
  "ft-gguf",
+ "ft-gpu",
  "ft-llm",
  "ft-model",
  "futures",

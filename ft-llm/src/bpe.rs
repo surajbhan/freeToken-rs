@@ -56,7 +56,7 @@ fn pre_regex(pre: &str) -> &'static str {
             r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
         }
         // qwen2 / qwen3 / qwen35 family
-        "qwen2" | "qwen35" | "qwen3" => {
+        "qwen2" | "qwen35" | "qwen3" | "qwen4" => {
             r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
         }
         // llama-3 style
@@ -129,7 +129,7 @@ impl BpeTokenizer {
             eos,
             stops,
             pre: Regex::new(pre_regex(pre))?,
-            ignore_merges: matches!(pre, "inkling2" | "llama3" | "llama-bpe"),
+            ignore_merges: matches!(pre, "inkling2" | "llama3" | "llama-bpe" | "qwen4"),
             vocab,
             id_of,
             merges,
