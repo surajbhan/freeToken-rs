@@ -6,6 +6,9 @@
 //!       logits vs the CPU reference (ft_llm::qwen4) on the same tokens
 //!   gq4 gguf=<path> mode=bench [batch=8] [prompt=256] [gen=64]
 //!       prefill one prompt per slot (TTFT), then batched decode tok/s
+//!   gq4 gguf=<path> mode=long [ctx=32768] [follow=512] [gen=16] [file=<text>]
+//!       cold prefill of ctx tokens (TTFT), then a follow-up turn of `follow`
+//!       new tokens on the same slot (KV/state cache hit), then decode at ctx
 //! common: [gpu=0] [cache_gb=10] [cap=512] [seq=4096] [admit=16]
 
 use ft_gguf::Gguf;
@@ -55,27 +58,33 @@ fn main() -> anyhow::Result<()> {
             let ctx = argn("ctx", 512);
             let chunks = argn("chunks", 4);
             let all = tok.encode(&std::fs::read_to_string(arg("file", ""))?);
-            let (mut nll, mut cnt) = (0f64, 0usize);
-            let t = Instant::now();
-            for c in 0..chunks.min(all.len() / ctx) {
-                let toks = &all[c * ctx..(c + 1) * ctx];
-                m.reset_slot(0)?;
-                let mut logits = Vec::new();
-                for (ci, part) in toks.chunks(cap).enumerate() {
-                    let e: Vec<(usize, u32)> = part.iter().map(|&t| (0, t)).collect();
-                    let want: Vec<bool> =
-                        (0..part.len()).map(|j| { let i = ci * cap + j; i >= ctx / 2 && i + 1 < ctx }).collect();
-                    logits.extend(m.forward(&e, &want)?);
+            // variants: qsa (default engine), dense (flash, no QSA), old (scalar attention, no QSA)
+            for var in arg("variants", "qsa").split(',') {
+                m.qsa_enabled = var == "qsa";
+                m.fa_min = if var == "old" { usize::MAX } else { 16 };
+                let (mut nll, mut cnt) = (0f64, 0usize);
+                let t = Instant::now();
+                print!("{var}: ");
+                for c in 0..chunks.min(all.len() / ctx) {
+                    let toks = &all[c * ctx..(c + 1) * ctx];
+                    m.reset_slot(0)?;
+                    let mut logits = Vec::new();
+                    for (ci, part) in toks.chunks(cap).enumerate() {
+                        let e: Vec<(usize, u32)> = part.iter().map(|&t| (0, t)).collect();
+                        let want: Vec<bool> =
+                            (0..part.len()).map(|j| { let i = ci * cap + j; i >= ctx / 2 && i + 1 < ctx }).collect();
+                        logits.extend(m.forward(&e, &want)?);
+                    }
+                    for (j, l) in logits.iter().enumerate() {
+                        nll += lse_nll(l, toks[ctx / 2 + j + 1] as usize);
+                        cnt += 1;
+                    }
+                    print!("[{}]{:.4},", c + 1, (nll / cnt as f64).exp());
+                    use std::io::Write;
+                    std::io::stdout().flush().ok();
                 }
-                for (j, l) in logits.iter().enumerate() {
-                    nll += lse_nll(l, toks[ctx / 2 + j + 1] as usize);
-                    cnt += 1;
-                }
-                print!("[{}]{:.4},", c + 1, (nll / cnt as f64).exp());
-                use std::io::Write;
-                std::io::stdout().flush().ok();
+                println!("\n{var}: llama-protocol PPL = {:.4}  ({:.1} tok/s prefill)", (nll / cnt as f64).exp(), (chunks * ctx) as f64 / t.elapsed().as_secs_f64());
             }
-            println!("\nllama-protocol PPL = {:.4}  ({:.1} tok/s prefill)", (nll / cnt as f64).exp(), (chunks * ctx) as f64 / t.elapsed().as_secs_f64());
         }
         "cmp" => {
             let n = argn("tokens", 64);
@@ -159,7 +168,61 @@ fn main() -> anyhow::Result<()> {
             );
             println!("{}", m.report());
         }
-        _ => anyhow::bail!("mode=ppl|cmp|bench"),
+        "long" => {
+            let n = argn("ctx", 32768);
+            let follow = argn("follow", 512);
+            let gen = argn("gen", 16);
+            let text = match arg("file", "").as_str() {
+                "" => "The quarterly operations report covers logistics, staffing, vendor contracts and budget variance across all regional sites. ".repeat(64),
+                f => std::fs::read_to_string(f)?,
+            };
+            let base = tok.encode(&text);
+            let all: Vec<u32> = base.iter().cycle().take(n + follow).copied().collect();
+            eprintln!("cfg: n_head {} n_kv {} head_dim {}", m.cfg.n_head, m.cfg.n_kv, m.cfg.head_dim);
+            m.reset_slot(0)?;
+            let prefill = |m: &mut Qwen4Gpu, toks: &[u32], label: &str| -> anyhow::Result<(f64, u32)> {
+                let t = Instant::now();
+                let mut lg = Vec::new();
+                let mut next_mark = 8192;
+                let mut done = 0;
+                for (ci, part) in toks.chunks(cap).enumerate() {
+                    let e: Vec<(usize, u32)> = part.iter().map(|&t| (0, t)).collect();
+                    let mut want = vec![false; part.len()];
+                    if (ci + 1) * cap >= toks.len() {
+                        *want.last_mut().unwrap() = true;
+                    }
+                    lg = m.forward(&e, &want)?;
+                    done += part.len();
+                    if done >= next_mark {
+                        eprintln!("  {label}: {done} tokens, {:.1}s ({:.0} tok/s)", t.elapsed().as_secs_f64(), done as f64 / t.elapsed().as_secs_f64());
+                        next_mark += 8192;
+                    }
+                }
+                Ok((t.elapsed().as_secs_f64(), argmax(&lg[0]) as u32))
+            };
+            let (tc, _) = prefill(&mut m, &all[..n], "cold")?;
+            println!("cold TTFT ({n} tokens): {tc:.2}s  ({:.0} tok/s)", n as f64 / tc);
+            let t = Instant::now();
+            let snap = m.snapshot(0)?;
+            println!("snapshot at {n}: {:.1} MB in {:.1} ms", snap.bytes() as f64 / 1e6, t.elapsed().as_secs_f64() * 1e3);
+            m.reset_prof();
+            let (th, mut last) = prefill(&mut m, &all[n..], "hit")?;
+            println!("cache-hit TTFT ({follow} new tokens on {n} cached): {th:.3}s");
+            eprintln!("{}", m.report());
+            let t = Instant::now();
+            for _ in 0..gen {
+                let lg = m.forward(&[(0, last)], &[true])?;
+                last = argmax(&lg[0]) as u32;
+            }
+            println!("decode at ctx {}: {:.1} tok/s", n + follow, gen as f64 / t.elapsed().as_secs_f64());
+            // next request sharing the first n tokens: rewind and prefill the rest
+            let t = Instant::now();
+            m.restore(0, &snap)?;
+            let tr = t.elapsed().as_secs_f64();
+            let (th2, _) = prefill(&mut m, &all[n..], "restored")?;
+            println!("prefix-cache TTFT (restore {:.1} ms + {follow} new tokens): {:.3}s", tr * 1e3, tr + th2);
+        }
+        _ => anyhow::bail!("mode=ppl|cmp|bench|long"),
     }
     Ok(())
 }

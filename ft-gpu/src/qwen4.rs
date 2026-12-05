@@ -40,6 +40,36 @@ struct AttnG {
     o: GW,
     qn: u64,
     kn: u64,
+    qsa: Option<QsaG>,
+}
+
+/// QSA indexer weights of one full-attention layer
+struct QsaG {
+    qp: GW,
+    kp: GW,
+    qn: u64,
+    kn: u64,
+}
+
+/// QSA per-layer cache and step scratch
+struct Qsa {
+    /// [slot][max_pool][128] f16 pooled indexer keys, per QSA layer
+    pooled: Vec<u64>,
+    /// [slot][4][128] f32 raw keys of the last positions, per QSA layer
+    ring: Vec<u64>,
+    max_pool: usize,
+    /// bitmap words per entry
+    w: usize,
+    /// pools kept per query (indexer_top_k / 4)
+    top: usize,
+    n_head: usize,
+    qi_raw: u64,
+    kr: u64,
+    qi: u64,
+    s: u64,
+    bm: u64,
+    l: u64,
+    c: u64,
 }
 
 enum MixG {
@@ -132,6 +162,8 @@ struct Scratch {
     slot: u64,
     pos: u64,
     runs: u64,
+    /// attention tiles: (first entry, count) of up to 64/G entries of one sequence
+    tiles: u64,
     // head
     hsel: u64,
     logits: u64,
@@ -163,6 +195,19 @@ pub struct ExpertCache {
     pcie_exp_s: f64,
 }
 
+/// A sequence-state checkpoint of one slot (see `Qwen4Gpu::snapshot`).
+pub struct SlotSnap {
+    pub len: usize,
+    prev: Vec<i64>,
+    data: Vec<u8>,
+}
+
+impl SlotSnap {
+    pub fn bytes(&self) -> usize {
+        self.data.len()
+    }
+}
+
 pub struct Qwen4Gpu {
     pub cfg: Config,
     dev: Dev,
@@ -184,10 +229,20 @@ pub struct Qwen4Gpu {
     pub max_batch: usize,
     pub max_seq: usize,
     sc: Scratch,
+    qsa: Option<Qsa>,
+    /// runtime attention switches (initialised from FT_FA_MIN / FT_QSA)
+    pub fa_min: usize,
+    pub qsa_enabled: bool,
     pub cache: ExpertCache,
     pub prof: [f64; 4],
     gprof_on: bool,
     gprof: std::cell::RefCell<[f64; 12]>,
+}
+
+/// FT_FA_MIN: smallest single-sequence step that uses flash attention (0 = never)
+fn fa_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FT_FA_MIN").ok().and_then(|v| v.parse().ok()).map(|v: usize| if v == 0 { usize::MAX } else { v }).unwrap_or(16))
 }
 
 fn wmat(g: &Gguf, name: &str) -> Result<WMat> {
@@ -265,6 +320,12 @@ impl Qwen4Gpu {
             };
             Ok(HcG { norm: dev.upload(&vecf(&g, norm)?)?, down, up: dev.upload_w(&wmat(&g, up)?)?, inject })
         };
+        // QSA: pools of 4 cells (compress ratio), indexer heads of 128
+        let qsa_heads = g.arch_u64("attention.indexer.head_count").unwrap_or(0) as usize;
+        let qsa_on = qsa_heads > 0
+            && g.arch_u64("attention.indexer.key_length").unwrap_or(0) == 128
+            && cfg.idx_top_k % 4 == 0
+            && std::env::var("FT_QSA").map_or(true, |v| v != "0");
         let mut layers = Vec::new();
         let (mut n_lin, mut n_attn) = (0, 0);
         for l in 0..cfg.n_layer {
@@ -279,6 +340,16 @@ impl Qwen4Gpu {
                         o: up_w(&mut dev, &p("attn_output.weight"))?,
                         qn: up_f(&mut dev, &p("attn_q_norm.weight"))?,
                         kn: up_f(&mut dev, &p("attn_k_norm.weight"))?,
+                        qsa: if qsa_on && g.tensors.contains_key(&p("indexer.q_proj.weight")) {
+                            Some(QsaG {
+                                qp: up_w(&mut dev, &p("indexer.q_proj.weight"))?,
+                                kp: up_w(&mut dev, &p("indexer.k_proj.weight"))?,
+                                qn: up_f(&mut dev, &p("indexer.q_norm.weight"))?,
+                                kn: up_f(&mut dev, &p("indexer.k_norm.weight"))?,
+                            })
+                        } else {
+                            None
+                        },
                     }),
                     n_attn - 1,
                 )
@@ -355,6 +426,34 @@ impl Qwen4Gpu {
             kc.push(dev.alloc(max_batch * max_seq * cfg.n_kv * cfg.head_dim * 2)?);
             vc.push(dev.alloc(max_batch * max_seq * cfg.n_kv * cfg.head_dim * 2)?);
         }
+        let n_qsa = layers.iter().filter(|l| matches!(&l.mix, MixG::Attn(a) if a.qsa.is_some())).count();
+        let qsa = if n_qsa > 0 {
+            let max_pool = max_seq / 4 + 1;
+            let w = max_pool.div_ceil(32);
+            let mut pooled = Vec::new();
+            let mut ring = Vec::new();
+            for _ in 0..n_attn {
+                pooled.push(dev.alloc(max_batch * max_pool * 128 * 2)?);
+                ring.push(dev.alloc(max_batch * 4 * 128 * 4)?);
+            }
+            Some(Qsa {
+                pooled,
+                ring,
+                max_pool,
+                w,
+                top: cfg.idx_top_k / 4,
+                n_head: qsa_heads,
+                qi_raw: dev.alloc(cap * qsa_heads * 128 * 4)?,
+                kr: dev.alloc(cap * 128 * 4)?,
+                qi: dev.alloc(cap * qsa_heads * 128 * 4)?,
+                s: dev.alloc(cap * max_pool * 4)?,
+                bm: dev.alloc(cap * w * 4)?,
+                l: dev.alloc(cap * max_pool * 4)?,
+                c: dev.alloc(cap * 4)?,
+            })
+        } else {
+            None
+        };
         let hcd = cfg.hc * cfg.hidden;
         let ple_hist_len = (cfg.ple_conv_k.saturating_sub(1)) * cfg.ple_ngram;
         let ple_hist = dev.alloc(max_batch * ple_hist_len.max(1) * hcd * 4)?;
@@ -417,6 +516,7 @@ impl Qwen4Gpu {
             slot: a(cap)?,
             pos: a(cap)?,
             runs: a(3 * cap)?,
+            tiles: a(2 * cap)?,
             hsel: a(32 * hcd)?,
             logits: a(32 * cfg.vocab)?,
         };
@@ -502,6 +602,9 @@ impl Qwen4Gpu {
             max_batch,
             max_seq,
             sc,
+            qsa,
+            fa_min: fa_min(),
+            qsa_enabled: true,
             cache,
             prof: [0.0; 4],
             gprof_on: std::env::var("FT_GPROF").map_or(false, |v| v == "1"),
@@ -613,6 +716,64 @@ impl Qwen4Gpu {
         self.dev.sync()
     }
 
+    /// Per-slot recurrent state regions (device pointer, bytes): conv and
+    /// DeltaNet states, the PLE conv history and the QSA raw-key rings.
+    /// KV cache and pooled indexer keys are position-indexed, so the cells
+    /// below a sequence's length stay valid without being saved.
+    fn slot_regions(&self, s: usize) -> Vec<(u64, usize)> {
+        let c = &self.cfg;
+        let cd = 2 * c.d_state * c.n_kh + c.d_inner;
+        let dv = c.d_inner / c.n_vh;
+        let mut r = Vec::new();
+        for &p in &self.cstate {
+            let b = (c.conv_k - 1) * cd * 4;
+            r.push((p + (s * b) as u64, b));
+        }
+        for &p in &self.sstate {
+            let b = c.n_vh * dv * c.d_state * 4;
+            r.push((p + (s * b) as u64, b));
+        }
+        let hl = (c.ple_conv_k.saturating_sub(1)) * c.ple_ngram;
+        let b = hl.max(1) * c.hc * c.hidden * 4;
+        r.push((self.ple_hist + (s * b) as u64, b));
+        if let Some(q) = &self.qsa {
+            for &p in &q.ring {
+                let b = 4 * 128 * 4;
+                r.push((p + (s * b) as u64, b));
+            }
+        }
+        r
+    }
+
+    /// Checkpoint a slot's sequence state at its current length (a few tens
+    /// of MB: the recurrent states, not the KV cache).
+    pub fn snapshot(&self, s: usize) -> Result<SlotSnap> {
+        let regs = self.slot_regions(s);
+        let mut data = vec![0u8; regs.iter().map(|r| r.1).sum()];
+        let mut off = 0;
+        for &(p, b) in &regs {
+            self.dev.dtoh(p, &mut data[off..off + b])?;
+            off += b;
+        }
+        self.dev.sync()?;
+        Ok(SlotSnap { len: self.pos[s], prev: self.prev[s].clone(), data })
+    }
+
+    /// Roll slot `s` back to a checkpoint taken from the same slot: its KV
+    /// cells below `snap.len` must not have been overwritten since.
+    pub fn restore(&mut self, s: usize, snap: &SlotSnap) -> Result<()> {
+        let regs = self.slot_regions(s);
+        anyhow::ensure!(regs.iter().map(|r| r.1).sum::<usize>() == snap.data.len(), "snapshot layout mismatch");
+        let mut off = 0;
+        for &(p, b) in &regs {
+            self.dev.htod(p, &snap.data[off..off + b])?;
+            off += b;
+        }
+        self.pos[s] = snap.len;
+        self.prev[s] = snap.prev.clone();
+        self.dev.sync()
+    }
+
     fn ple_rows(&self, tok: u32, prev: &[i64]) -> Vec<usize> {
         let c = &self.cfg;
         let n_gram = c.ple_ngram;
@@ -683,6 +844,18 @@ impl Qwen4Gpu {
             }
         }
         let n_runs = runs.len() / 3;
+        let max_pos = pos.iter().copied().max().unwrap_or(0) as usize;
+        let tpb = (64 / (c.n_head / c.n_kv).max(1)).max(1);
+        let mut tiles: Vec<i32> = Vec::new();
+        let mut longest_run = 0;
+        for r in runs.chunks(3) {
+            let (start, len) = (r[1] as usize, r[2] as usize);
+            longest_run = longest_run.max(len);
+            for t0 in (0..len).step_by(tpb) {
+                tiles.extend_from_slice(&[(start + t0) as i32, (len - t0).min(tpb) as i32]);
+            }
+        }
+        let n_tiles = tiles.len() / 2;
         let slots: Vec<i32> = entries.iter().map(|&(s, _)| s as i32).collect();
         // host-side gathers: token embeddings and PLE rows
         let emb: Vec<f32> = entries
@@ -699,6 +872,7 @@ impl Qwen4Gpu {
         d.put(s.slot, &slots)?;
         d.put(s.pos, &pos)?;
         d.put(s.runs, &runs)?;
+        d.put(s.tiles, &tiles)?;
         if let Some(tab) = &self.ple_table {
             let mut prev = self.prev.clone();
             let mut rows = Vec::with_capacity(n);
@@ -746,7 +920,7 @@ impl Qwen4Gpu {
             self.mark(1, &mut tg);
             match &lw.mix {
                 MixG::Lin(w) => self.linear_attn(w, lw.sub, n, n_runs)?,
-                MixG::Attn(w) => self.full_attn(w, lw.sub, n)?,
+                MixG::Attn(w) => self.full_attn(w, lw.sub, n, n_tiles, longest_run, max_pos)?,
             }
             d.launch("hc_combine", (n as u32, 1, 1), 256, &[A::P(s.res), A::P(s.out), A::P(s.inj), A::I(h as i32), A::I(hc as i32)])?;
             // ---- MoE
@@ -820,7 +994,7 @@ impl Qwen4Gpu {
         d.mm(&w.out, s.o, c.d_inner, s.out, c.hidden, n, false)
     }
 
-    fn full_attn(&self, w: &AttnG, ai: usize, n: usize) -> Result<()> {
+    fn full_attn(&self, w: &AttnG, ai: usize, n: usize, n_tiles: usize, longest_run: usize, max_pos: usize) -> Result<()> {
         let c = &self.cfg;
         let d = &self.dev;
         let s = &self.sc;
@@ -831,6 +1005,35 @@ impl Qwen4Gpu {
         d.mm(&w.v, s.cur, c.hidden, s.vx, nkv * hd, n, false)?;
         anyhow::ensure!(hd == 256, "attention kernels assume head_dim 256");
         d.launch("attn_prep", (n as u32, nh as u32, 1), hd as u32, &[A::P(s.big), A::I(ldq as i32), A::P(s.kx), A::P(s.vx), A::I((nkv * hd) as i32), A::P(s.slot), A::P(s.pos), A::P(w.qn), A::P(w.kn), A::P(self.inv_freq), A::I(c.n_rot as i32), A::I(nh as i32), A::I(nkv as i32), A::I(hd as i32), A::F(c.eps), A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::I(self.max_seq as i32)])?;
+        let fa_ok = 64 % (nh / nkv) == 0;
+        // tensor-core flash attention; each query tile packs up to 64/G
+        // consecutive tokens of one sequence x the G query heads of a KV head
+        let fa = |l: u64, cnt: u64, bm: u64, w: usize, lmax: usize| -> Result<()> {
+            d.launch_smem("attn_fa256", (n_tiles as u32, nkv as u32, 1), 128, crate::FA256_SMEM as u32, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(n as i32), A::I(nh as i32), A::I(nkv as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o), A::P(s.tiles), A::P(l), A::I(lmax as i32), A::P(cnt), A::P(bm), A::I(w as i32)])
+        };
+        if let (Some(qw), Some(q), true) = (&w.qsa, &self.qsa, self.qsa_enabled) {
+            // indexer: queries, pooled keys of completed pools, raw-key ring
+            let nhi = q.n_head;
+            d.mm(&qw.qp, s.cur, c.hidden, q.qi_raw, nhi * 128, n, false)?;
+            d.mm(&qw.kp, s.cur, c.hidden, q.kr, 128, n, false)?;
+            d.launch("qsa_prep", (n as u32, 1, 1), 128, &[A::P(q.qi_raw), A::P(q.kr), A::P(s.slot), A::P(s.pos), A::I(nhi as i32), A::P(qw.qn), A::P(qw.kn), A::P(self.inv_freq), A::I(c.n_rot as i32), A::F(c.eps), A::P(q.ring[ai]), A::P(q.qi), A::P(q.pooled[ai]), A::I(q.max_pool as i32)])?;
+            d.launch("qsa_ring", (n as u32, 1, 1), 128, &[A::P(q.kr), A::P(s.slot), A::P(s.pos), A::I(n as i32), A::P(q.ring[ai])])?;
+            let max_vis = (max_pos + 1) / 4;
+            if max_vis > q.top && fa_ok {
+                anyhow::ensure!(nhi == 4, "qsa_score assumes 4 indexer heads");
+                d.launch("qsa_score", (n.div_ceil(8) as u32, max_vis.div_ceil(64) as u32, 1), 256, &[A::P(q.qi), A::P(q.pooled[ai]), A::P(s.slot), A::P(s.pos), A::I(n as i32), A::I(q.max_pool as i32), A::P(q.s), A::I(q.max_pool as i32)])?;
+                d.launch("qsa_topk", (n as u32, 1, 1), 256, &[A::P(q.s), A::I(q.max_pool as i32), A::P(s.pos), A::I(q.top as i32), A::P(q.bm), A::I(q.w as i32)])?;
+                d.launch("qsa_union", (n_tiles as u32, 1, 1), 256, &[A::P(q.bm), A::I(q.w as i32), A::P(s.tiles), A::P(q.l), A::I(q.max_pool as i32), A::P(q.c)])?;
+                fa(q.l, q.c, q.bm, q.w, q.max_pool)?;
+                return d.mm(&w.o, s.o, nh * hd, s.out, c.hidden, n, false);
+            }
+        }
+        // any prompt chunk in the step: flash for all tiles (decode tokens get
+        // single-token tiles); pure decode below the QSA budget: attn_fwd
+        if longest_run >= self.fa_min && fa_ok {
+            fa(0, 0, 0, 0, 0)?;
+            return d.mm(&w.o, s.o, nh * hd, s.out, c.hidden, n, false);
+        }
         d.launch("attn_fwd", (n as u32, nh as u32, 1), 256, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(nh as i32), A::I(nkv as i32), A::I(hd as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o)])?;
         d.mm(&w.o, s.o, nh * hd, s.out, c.hidden, n, false)
     }

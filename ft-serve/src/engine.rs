@@ -37,6 +37,15 @@ pub trait Engine: Send {
     /// asked for one.
     fn step(&mut self, work: &mut [SeqWork]) -> Result<Vec<Option<u32>>>;
     fn describe(&self) -> String;
+    /// Prefix caching: checkpoint the slot's sequence state at its current
+    /// length (None: not supported by this engine).
+    fn snapshot(&mut self, _slot: usize) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+    /// Roll the slot back to a checkpoint it produced earlier.
+    fn restore(&mut self, _slot: usize, _snap: &(dyn std::any::Any + Send)) -> bool {
+        false
+    }
 }
 
 /// Per-sequence sampler state (rng + penalty counts).

@@ -1048,3 +1048,405 @@ MMT_KERNEL(mmt_bf16, BF16, 64)
 MMT_KERNEL(mmt_f32, F32, 64)
 MMT_KERNEL(grpt_q4k, Q4K, 32)
 MMT_KERNEL(grpt_q6k, Q6K, 32)
+
+// ---- flash-attention prefill (mma.sync m16n8k16, f16 in / f32 accumulate)
+// Block = 4 warps, 64 query rows packed as (token, head-in-GQA-group) so the
+// 8 query heads that share a KV head reuse each K/V tile (8x less KV traffic).
+// All entries of the launch belong to one slot with consecutive positions.
+// Q:[n][nh][hd] f32 (normed+roped), Qf gate at Qf[e*ldq + h*2*hd + hd + i].
+// Dynamic smem: Qs[64][hd+8] + Ks[32][hd+8] + Vt[hd][40] halves.
+#define FA_BQ 64
+#define FA_BK 32
+// m16n8k16 as two m16n8k8 (the k8 shape is available from sm_75)
+__device__ __forceinline__ void mma16816(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[2]), "r"(a[3]), "r"(b1));
+}
+__device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
+    __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<unsigned*>(&h);
+}
+template <int HD>
+__device__ void fa_body(const float* Q, const __half* Kc, const __half* Vc, const int* slot, const int* pos, int n,
+                        int nh, int nkv, int max_seq, float scale, const float* Qf, int ldq, float* O, const int* tiles,
+                        const int* L, int lmax, const int* C, const unsigned* BM, int W) {
+    extern __shared__ __align__(16) unsigned char fa_smem[];
+    constexpr int HP = HD + 8, VP = FA_BK + 8, FNT = HD / 8;
+    __half* Qs = (__half*)fa_smem;
+    __half* Ks = Qs + FA_BQ * HP;
+    __half* Vt = Ks + FA_BK * HP;
+    __shared__ int kp[FA_BK];
+    const int G = nh / nkv;
+    // a tile is up to 64/G consecutive entries of one sequence: (first, count)
+    const int kvh = blockIdx.y, tok0 = tiles[2 * blockIdx.x], tpb = tiles[2 * blockIdx.x + 1];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    const float qs = scale * 1.4426950408889634f;  // exp2 domain
+    for (int i = threadIdx.x; i < FA_BQ * HD / 4; i += blockDim.x) {
+        const int r = i / (HD / 4), d = (i % (HD / 4)) * 4;
+        const int tok = tok0 + r / G, h = kvh * G + r % G;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (r / G < tpb && tok < n) v = *(const float4*)(Q + ((size_t)tok * nh + h) * HD + d);
+        __half2* dst = (__half2*)(Qs + r * HP + d);
+        dst[0] = __floats2half2_rn(v.x * qs, v.y * qs);
+        dst[1] = __floats2half2_rn(v.z * qs, v.w * qs);
+    }
+    const bool sparse = L != nullptr;
+    const int last = min(n, tok0 + tpb) - 1;
+    const int ngr = sparse ? C[blockIdx.x] : 0;
+    const int nkeys = sparse ? ngr * 4 : pos[last] + 1;
+    const int* lst = sparse ? L + (size_t)blockIdx.x * lmax : nullptr;
+    const size_t base = (size_t)slot[tok0] * max_seq * nkv * HD;
+    const int r0 = 16 * warp + g, r1 = r0 + 8;
+    const int tk0 = tok0 + r0 / G, tk1 = tok0 + r1 / G;
+    const bool v0 = r0 / G < tpb && tk0 < n, v1 = r1 / G < tpb && tk1 < n;
+    const int p0 = v0 ? pos[tk0] : -1, p1 = v1 ? pos[tk1] : -1;
+    const unsigned* bm0 = sparse && v0 ? BM + (size_t)tk0 * W : nullptr;
+    const unsigned* bm1 = sparse && v1 ? BM + (size_t)tk1 * W : nullptr;
+    float o[FNT][4];
+#pragma unroll
+    for (int j = 0; j < FNT; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+    for (int k0 = 0; k0 < nkeys; k0 += FA_BK) {
+        __syncthreads();
+        if (threadIdx.x < FA_BK) {
+            const int j = threadIdx.x;
+            int kpos = -1;
+            if (sparse) {
+                const int gi = (k0 + j) >> 2;
+                if (gi < ngr) kpos = 4 * lst[gi] + (j & 3);
+            } else if (k0 + j < nkeys) {
+                kpos = k0 + j;
+            }
+            kp[j] = kpos;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < FA_BK * HD / 8; i += blockDim.x) {
+            const int j = i / (HD / 8), d = (i % (HD / 8)) * 8;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            const int kpos = kp[j];
+            if (kpos >= 0) {
+                const size_t off = base + ((size_t)kpos * nkv + kvh) * HD + d;
+                kv = *(const uint4*)(Kc + off);
+                vv = *(const uint4*)(Vc + off);
+            }
+            *(uint4*)(Ks + j * HP + d) = kv;
+            const __half* vh = (const __half*)&vv;
+#pragma unroll
+            for (int u = 0; u < 8; u++) Vt[(d + u) * VP + j] = vh[u];
+        }
+        __syncthreads();
+        float s[4][4];
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+#pragma unroll 4
+        for (int kk = 0; kk < HD / 16; kk++) {
+            unsigned a[4];
+            const __half* qa = Qs + (16 * warp + g) * HP + kk * 16 + t4 * 2;
+            a[0] = *(const unsigned*)qa;
+            a[1] = *(const unsigned*)(qa + 8 * HP);
+            a[2] = *(const unsigned*)(qa + 8);
+            a[3] = *(const unsigned*)(qa + 8 * HP + 8);
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++) {
+                const __half* kb = Ks + (nt * 8 + g) * HP + kk * 16 + t4 * 2;
+                mma16816(s[nt], a, *(const unsigned*)kb, *(const unsigned*)(kb + 8));
+            }
+        }
+        float mx0 = -INFINITY, mx1 = -INFINITY;
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++) {
+            // the pair (kl, kl+1) lies in one group of 4
+            const int kl = nt * 8 + t4 * 2;
+            const int ka = kp[kl], kb2 = kp[kl + 1];
+            bool ok0a = ka >= 0 && ka <= p0, ok0b = kb2 >= 0 && kb2 <= p0;
+            bool ok1a = ka >= 0 && ka <= p1, ok1b = kb2 >= 0 && kb2 <= p1;
+            if (sparse && ka >= 0) {
+                const int grp = ka >> 2;
+                const bool in0 = bm0 && ((bm0[grp >> 5] >> (grp & 31)) & 1u);
+                const bool in1 = bm1 && ((bm1[grp >> 5] >> (grp & 31)) & 1u);
+                ok0a &= in0;
+                ok0b &= in0;
+                ok1a &= in1;
+                ok1b &= in1;
+            }
+            if (!ok0a) s[nt][0] = -INFINITY;
+            if (!ok0b) s[nt][1] = -INFINITY;
+            if (!ok1a) s[nt][2] = -INFINITY;
+            if (!ok1b) s[nt][3] = -INFINITY;
+            mx0 = fmaxf(mx0, fmaxf(s[nt][0], s[nt][1]));
+            mx1 = fmaxf(mx1, fmaxf(s[nt][2], s[nt][3]));
+        }
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffff, mx0, 1));
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffff, mx0, 2));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffff, mx1, 1));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffff, mx1, 2));
+        const float n0 = fmaxf(m0, mx0), n1 = fmaxf(m1, mx1);
+        const float c0 = n0 == -INFINITY ? 1.f : exp2f(m0 - n0), c1 = n1 == -INFINITY ? 1.f : exp2f(m1 - n1);
+        const float b0 = n0 == -INFINITY ? 0.f : n0, b1 = n1 == -INFINITY ? 0.f : n1;
+        m0 = n0;
+        m1 = n1;
+        l0 *= c0;  // per-lane partial sums share the row's rescale factor
+        l1 *= c1;
+        unsigned pa[2][4];
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++) {
+            const float e0 = exp2f(s[nt][0] - b0), e1 = exp2f(s[nt][1] - b0);
+            const float e2 = exp2f(s[nt][2] - b1), e3 = exp2f(s[nt][3] - b1);
+            l0 += e0 + e1;
+            l1 += e2 + e3;
+            pa[nt >> 1][(nt & 1) * 2 + 0] = pack_h2(e0, e1);
+            pa[nt >> 1][(nt & 1) * 2 + 1] = pack_h2(e2, e3);
+        }
+#pragma unroll
+        for (int j = 0; j < FNT; j++) {
+            o[j][0] *= c0;
+            o[j][1] *= c0;
+            o[j][2] *= c1;
+            o[j][3] *= c1;
+        }
+#pragma unroll
+        for (int j = 0; j < FNT; j++) {
+#pragma unroll
+            for (int ks = 0; ks < 2; ks++) {
+                const __half* vb = Vt + (j * 8 + g) * VP + ks * 16 + t4 * 2;
+                mma16816(o[j], pa[ks], *(const unsigned*)vb, *(const unsigned*)(vb + 8));
+            }
+        }
+    }
+    l0 += __shfl_xor_sync(0xffffffff, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffff, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffff, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffff, l1, 2);
+#pragma unroll
+    for (int rr = 0; rr < 2; rr++) {
+        const int r = rr ? r1 : r0, tok = tok0 + r / G, h = kvh * G + r % G;
+        if (!(rr ? v1 : v0)) continue;
+        const float inv = 1.f / (rr ? l1 : l0);
+        const float* gp = Qf + (size_t)tok * ldq + (size_t)h * 2 * HD + HD;
+        float* op = O + ((size_t)tok * nh + h) * HD;
+#pragma unroll
+        for (int j = 0; j < FNT; j++) {
+            const int d = j * 8 + t4 * 2;
+            op[d] = o[j][rr * 2] * inv * sigm(gp[d]);
+            op[d + 1] = o[j][rr * 2 + 1] * inv * sigm(gp[d + 1]);
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(128) attn_fa256(const float* Q, const __half* Kc, const __half* Vc,
+                                                             const int* slot, const int* pos, int n, int nh, int nkv,
+                                                             int max_seq, float scale, const float* Qf, int ldq,
+                                                             float* O, const int* tiles, const int* L, int lmax,
+                                                             const int* C, const unsigned* BM, int W) {
+    fa_body<256>(Q, Kc, Vc, slot, pos, n, nh, nkv, max_seq, scale, Qf, ldq, O, tiles, L, lmax, C, BM, W);
+}
+
+// ---- QSA sparse attention (indexer over pools of 4 cells, top-k pools + tail)
+// norm + partial NeoX rope of one 128-wide vector by a 128-thread block
+__device__ float qsa_norm_rope(float x, const float* g, const float* inv_freq, int n_rot, int p, float eps,
+                               float* buf, float* red) {
+    const int i = threadIdx.x;
+    float s = warp_sum(x * x);
+    if ((i & 31) == 0) red[i >> 5] = s;
+    __syncthreads();
+    const float tot = red[0] + red[1] + red[2] + red[3];
+    buf[i] = x * rsqrtf(tot / 128.f + eps) * g[i];
+    __syncthreads();
+    float out = buf[i];
+    const int half = n_rot / 2;
+    if (i < n_rot) {
+        const int fi = i < half ? i : i - half;
+        float sn, cs;
+        __sincosf((float)p * inv_freq[fi], &sn, &cs);
+        out = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i] * cs + buf[i - half] * sn;
+    }
+    __syncthreads();
+    return out;
+}
+
+// Per entry: QI[e][h] = rope(rmsnorm(QIraw[e][h]) * qn) for the 4 indexer heads,
+// and, for each entry that completes a pool (pos%4==3), the pooled key
+// rope(rmsnorm(mean of the 4 raw keys) * kn) at the pool's first position.
+// Raw keys of earlier steps come from the per-slot ring [slot][4][128].
+// Grid (n), block 128.
+extern "C" __global__ void qsa_prep(const float* QIraw, const float* KR, const int* slot, const int* pos, int n_head_i,
+                                    const float* qn, const float* kn, const float* inv_freq, int n_rot, float eps,
+                                    const float* ring, float* QI, __half* pooled, int max_pool) {
+    const int e = blockIdx.x, i = threadIdx.x;
+    __shared__ float buf[128], red[4];
+    const int p = pos[e];
+    for (int h = 0; h < n_head_i; h++) {
+        const float v = qsa_norm_rope(QIraw[((size_t)e * n_head_i + h) * 128 + i], qn, inv_freq, n_rot, p, eps, buf, red);
+        QI[((size_t)e * n_head_i + h) * 128 + i] = v;
+    }
+    if ((p & 3) != 3) return;
+    const int s = slot[e];
+    float acc = 0.f;
+    for (int m = 0; m < 4; m++) {
+        const int q = p - m, ee = e - m;
+        // in-step if that entry exists, is the same slot and holds position q
+        if (ee >= 0 && slot[ee] == s && pos[ee] == q)
+            acc += KR[(size_t)ee * 128 + i];
+        else
+            acc += ring[((size_t)s * 4 + (q & 3)) * 128 + i];
+    }
+    const float v = qsa_norm_rope(acc * 0.25f, kn, inv_freq, n_rot, p - 3, eps, buf, red);
+    pooled[((size_t)s * max_pool + (p >> 2)) * 128 + i] = __float2half(v);
+}
+
+// Keep the raw indexer keys of each slot's last (up to 3 needed) positions.
+// Grid (n), block 128; only entries among the last 4 of their slot's run write.
+extern "C" __global__ void qsa_ring(const float* KR, const int* slot, const int* pos, int n, float* ring) {
+    const int e = blockIdx.x, i = threadIdx.x;
+    const int s = slot[e], p = pos[e];
+    if (e + 4 < n && slot[e + 4] == s && pos[e + 4] == p + 4) return;  // a later entry owns this ring cell
+    ring[((size_t)s * 4 + (p & 3)) * 128 + i] = KR[(size_t)e * 128 + i];
+}
+
+// S[e][g] = sum_h relu(QI[e][h] . pooled[slot][g]) / sqrt(128) for visible pools
+// g < (pos+1)/4. Block 256 = 8 entries x 64 pools (2 entries per thread).
+// Grid (ceil(n/8), ceil(max_vis/64)).
+extern "C" __global__ void qsa_score(const float* QI, const __half* pooled, const int* slot, const int* pos, int n,
+                                     int max_pool, float* S, int lds) {
+    __shared__ float qs[8][4 * 128];
+    __shared__ __half ks[64][130];
+    const int e0 = blockIdx.x * 8, g0 = blockIdx.y * 64, t = threadIdx.x;
+    const int s = slot[min(e0, n - 1)];
+    for (int i = t; i < 8 * 512; i += 256) {
+        const int ee = e0 + i / 512;
+        qs[i / 512][i % 512] = ee < n ? QI[(size_t)ee * 512 + i % 512] : 0.f;
+    }
+    // the 8 entries of a block may span slots in mixed (decode) batches:
+    // handle per-entry slots by loading keys of the first entry's slot and
+    // falling back to direct reads for the others
+    for (int i = t; i < 64 * 128; i += 256) {
+        const int g = g0 + i / 128;
+        ks[i / 128][i % 128] = g < max_pool ? pooled[((size_t)s * max_pool + g) * 128 + i % 128] : __float2half(0.f);
+    }
+    __syncthreads();
+    const int j = t & 63, eb = (t >> 6) * 2, g = g0 + j;
+    for (int u = 0; u < 2; u++) {
+        const int ee = e0 + eb + u;
+        if (ee >= n) continue;
+        const int nv = (pos[ee] + 1) >> 2;
+        if (g >= nv) continue;
+        const __half* kr = slot[ee] == s ? &ks[j][0] : pooled + ((size_t)slot[ee] * max_pool + g) * 128;
+        float tot = 0.f;
+        for (int h = 0; h < 4; h++) {
+            float d = 0.f;
+            const float* q = &qs[eb + u][h * 128];
+#pragma unroll 8
+            for (int k = 0; k < 128; k++) d += q[k] * __half2float(kr[k]);
+            tot += fmaxf(d, 0.f);
+        }
+        S[(size_t)ee * lds + g] = tot * 0.08838834764831845f;
+    }
+}
+
+// Per entry: bitmap BM[e][W] of key groups to attend: the top `topk` visible
+// pools by score (all of them when there are at most topk) plus the entry's
+// own incomplete group. Radix select on the (non-negative) float bits.
+// Grid (n), block 256.
+extern "C" __global__ void qsa_topk(const float* S, int lds, const int* pos, int topk, unsigned* BM, int W) {
+    const int e = blockIdx.x, t = threadIdx.x;
+    const int p = pos[e], nv = (p + 1) >> 2;
+    unsigned* bm = BM + (size_t)e * W;
+    const int own = p >> 2;  // incomplete when p%4 != 3
+    for (int w = t; w < W; w += 256) bm[w] = 0u;
+    __syncthreads();
+    const float* s = S + (size_t)e * lds;
+    if (nv <= topk) {
+        for (int w = t; w < W; w += 256) {
+            const int lo = w * 32;
+            unsigned m = 0u;
+            if (lo + 32 <= nv) m = 0xffffffffu;
+            else if (lo < nv) m = (1u << (nv - lo)) - 1u;
+            bm[w] = m;
+        }
+    } else {
+        __shared__ unsigned hist[256];
+        __shared__ unsigned prefix, want, cnt_gt;
+        if (t == 0) {
+            prefix = 0u;
+            want = topk;
+        }
+        __syncthreads();
+        // find the topk-th largest key bit pattern, 8 bits at a time
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            hist[t] = 0u;
+            __syncthreads();
+            const unsigned hmask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+            for (int g = t; g < nv; g += 256) {
+                const unsigned u = __float_as_uint(s[g]);
+                if ((u & hmask) == (prefix & hmask)) atomicAdd(&hist[(u >> shift) & 255], 1u);
+            }
+            __syncthreads();
+            if (t == 0) {
+                unsigned acc = 0;
+                int b = 255;
+                for (; b > 0; b--) {
+                    if (acc + hist[b] >= want) break;
+                    acc += hist[b];
+                }
+                prefix |= (unsigned)b << shift;
+                want -= acc;
+            }
+            __syncthreads();
+        }
+        // prefix = threshold pattern; take all above, then `want` ties
+        if (t == 0) cnt_gt = 0u;
+        __syncthreads();
+        const unsigned thr = prefix;
+        for (int g = t; g < nv; g += 256) {
+            const unsigned u = __float_as_uint(s[g]);
+            bool take = u > thr;
+            if (u == thr) take = atomicAdd(&cnt_gt, 1u) < want;
+            if (take) atomicOr(&bm[g >> 5], 1u << (g & 31));
+        }
+    }
+    __syncthreads();
+    if (t == 0 && (p & 3) != 3) atomicOr(&bm[own >> 5], 1u << (own & 31));
+}
+
+// Per attention tile (consecutive entries of one sequence): sorted union of their key
+// groups -> L[tile][...] and C[tile]. Grid (n_tiles), block 256.
+extern "C" __global__ void qsa_union(const unsigned* BM, int W, const int* tiles, int* L, int lmax, int* C) {
+    const int tile = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int e0 = tiles[2 * tile], e1 = e0 + tiles[2 * tile + 1];
+    __shared__ int base, wc[8];
+    if (t == 0) base = 0;
+    __syncthreads();
+    int* l = L + (size_t)tile * lmax;
+    for (int w0 = 0; w0 < W; w0 += 256) {
+        const int w = w0 + t;
+        unsigned m = 0u;
+        if (w < W)
+            for (int e = e0; e < e1; e++) m |= BM[(size_t)e * W + w];
+        // exclusive prefix of popcounts across the block
+        const int c = __popc(m);
+        int x = c;
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffff, x, o);
+            if (lane >= o) x += y;
+        }
+        if (lane == 31) wc[warp] = x;
+        __syncthreads();
+        int off = base;
+        for (int i = 0; i < warp; i++) off += wc[i];
+        off += x - c;
+        while (m) {
+            const int b = __ffs(m) - 1;
+            m &= m - 1;
+            l[off++] = w * 32 + b;
+        }
+        __syncthreads();
+        if (t == 255) base = off;
+        __syncthreads();
+    }
+    if (t == 0) C[tile] = base;
+}

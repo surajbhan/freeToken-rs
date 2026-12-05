@@ -42,7 +42,7 @@ const STAGE_BYTES: usize = 96 << 20;
 
 const KERNELS: &[&str] = &[
     "mm_q4k", "mm_q6k", "mm_bf16", "mm_f32", "pair_q4k", "pair_q6k", "rmsnorm_g", "hc_init", "hc_lo", "hc_mean",
-    "hc_combine", "swiglu", "moe_reduce", "gdn_conv", "gdn_prep", "gdn_rec128", "attn_prep", "attn_fwd", "ple_gate",
+    "hc_combine", "swiglu", "moe_reduce", "gdn_conv", "gdn_prep", "gdn_rec128", "attn_prep", "attn_fwd", "attn_fa256", "qsa_prep", "qsa_ring", "qsa_score", "qsa_topk", "qsa_union", "ple_gate",
     "ple_conv", "gather_rows_f32", "mmkw_q4k", "mmkw_q6k", "mmkw_bf16", "mmkw_f32", "grp_q4k", "grp_q6k",
     "scatter_rows_f32", "quant_q8", "mmq_q4k", "mmq_q6k", "grpq_q4k", "grpq_q6k", "gdn_rec_w", "mmt_q4k", "mmt_q6k", "mmt_bf16", "mmt_f32", "grpt_q4k", "grpt_q6k",
 ];
@@ -68,6 +68,8 @@ impl Dev {
         for &k in KERNELS {
             funcs.insert(k, module.load_function(k)?);
         }
+        // kernels using more than the default 48 KB of dynamic shared memory
+        funcs["attn_fa256"].set_attribute(sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA256_SMEM as i32)?;
         let mut stage: *mut core::ffi::c_void = std::ptr::null_mut();
         let rc = unsafe { sys::cuMemHostAlloc(&mut stage, STAGE_BYTES, 0) };
         if rc != sys::CUresult::CUDA_SUCCESS {
@@ -199,8 +201,12 @@ impl Dev {
     }
 
     pub fn launch(&self, name: &str, grid: (u32, u32, u32), block: u32, args: &[A]) -> Result<()> {
+        self.launch_smem(name, grid, block, 0, args)
+    }
+
+    pub fn launch_smem(&self, name: &str, grid: (u32, u32, u32), block: u32, smem: u32, args: &[A]) -> Result<()> {
         let f = self.funcs.get(name).ok_or_else(|| anyhow::anyhow!("no kernel {name}"))?;
-        let cfg = LaunchConfig { grid_dim: grid, block_dim: (block, 1, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig { grid_dim: grid, block_dim: (block, 1, 1), shared_mem_bytes: smem };
         let mut lb = self.stream.launch_builder(f);
         // the builder keeps references, so the values must outlive launch()
         let (mut ps, mut is, mut fs) = (Vec::new(), Vec::new(), Vec::new());
@@ -232,6 +238,9 @@ impl Dev {
         Ok(())
     }
 }
+
+/// attn_fa256 dynamic shared memory: Qs[64][264] + Ks[32][264] + Vt[256][40] halves
+pub const FA256_SMEM: usize = (64 * 264 + 32 * 264 + 256 * 40) * 2;
 
 /// A download landed in the staging arena (valid between a sync and the next).
 pub struct Staged {

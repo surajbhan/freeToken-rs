@@ -120,6 +120,25 @@ impl Engine for GpuQwen4 {
             .map(|w| w.sample.as_mut().map(|s| s.sample(&mut logits.next().unwrap())))
             .collect())
     }
+    fn snapshot(&mut self, slot: usize) -> Option<Box<dyn std::any::Any + Send>> {
+        match self.m.snapshot(slot) {
+            Ok(s) => Some(Box::new(s)),
+            Err(e) => {
+                eprintln!("ft-serve: snapshot({slot}) failed: {e}");
+                None
+            }
+        }
+    }
+    fn restore(&mut self, slot: usize, snap: &(dyn std::any::Any + Send)) -> bool {
+        let Some(s) = snap.downcast_ref::<ft_gpu::qwen4::SlotSnap>() else { return false };
+        match self.m.restore(slot, s) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("ft-serve: restore({slot}) failed: {e}");
+                false
+            }
+        }
+    }
     fn describe(&self) -> String {
         format!("cuda+cpu/qwen4exp hybrid batch={} chunk={} {}", self.m.max_batch, self.chunk, self.m.report())
     }
