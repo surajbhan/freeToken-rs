@@ -137,6 +137,9 @@ fn main() -> anyhow::Result<()> {
             let warm = argn("warm", 16);
             let mut times = Vec::new();
             for step in 0..gen + warm {
+                if step == warm {
+                    m.reset_prof();
+                }
                 let e: Vec<(usize, u32)> = (0..batch).map(|s| (s, last[s])).collect();
                 let t = Instant::now();
                 let lg = m.forward(&e, &vec![true; batch])?;

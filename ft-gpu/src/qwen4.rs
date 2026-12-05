@@ -391,7 +391,11 @@ impl Qwen4Gpu {
         let base = dev.alloc(n_slots * slot_bytes)?;
         // page-lock the expert tensors (read-only mmap) for direct DMA, then
         // staging slots for prefill streaming
-        let mut stream_slots: usize = std::env::var("FT_STREAM_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        // DISABLED by default: cuMemHostRegister on a file-backed mmap leaves
+        // the pages dirty-accounted on unpin (kernel 6.8: Dirty grew past
+        // MemTotal, every writer on the host throttled in balance_dirty_pages
+        // until reboot). Needs a pinned anonymous copy instead.
+        let mut stream_slots: usize = std::env::var("FT_STREAM_SLOTS_UNSAFE_MMAP_PIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut stream_base = 0;
         let mut pcie_exp_s = 0.0;
         if stream_slots > 0 {
@@ -1072,6 +1076,14 @@ impl Qwen4Gpu {
             self.gprof.borrow_mut()[i] += t.elapsed().as_secs_f64();
             *t = std::time::Instant::now();
         }
+    }
+
+    pub fn reset_prof(&mut self) {
+        self.prof = [0.0; 4];
+        *self.gprof.borrow_mut() = [0.0; 12];
+        self.cache.hits = 0;
+        self.cache.misses = 0;
+        self.cache.streamed = 0;
     }
 
     pub fn report(&self) -> String {
