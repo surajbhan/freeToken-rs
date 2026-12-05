@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
         let rows = (t.dims[1] as usize).min(1024);
         let w = unsafe { WMat::new(wt, k, rows, &g.tensor_data(name)?[..wt.row_bytes(k) * rows]) };
         let gw = dev.upload_w(&w)?;
-        for &n in &[1usize, 3, 8, 13] {
+        for &n in &[1usize, 3, 8, 13, 40, 100] {
             let mut x = vec![0f32; n * k];
             let mut s = 12345u64;
             for v in x.iter_mut() {
@@ -50,7 +50,7 @@ fn main() -> anyhow::Result<()> {
                     maxv = maxv.max(refv.abs());
                 }
             }
-            println!("{wt:?} {name} k={k} rows={rows} n={n}: max|err| {maxe:.2e} (max|y| {maxv:.2e}) {}", if maxe <= (if matches!(wt, WType::Q4K | WType::Q6K) { 2e-2 } else { 1e-3 }) * maxv.max(1.0) { "OK" } else { "MISMATCH" });
+            println!("{wt:?} {name} k={k} rows={rows} n={n}: max|err| {maxe:.2e} (max|y| {maxv:.2e}) {}", if maxe <= (if matches!(wt, WType::Q4K | WType::Q6K) { 2e-2 } else if n >= ft_gpu::mmt_min() { 5e-3 } else { 1e-3 }) * maxv.max(1.0) { "OK" } else { "MISMATCH" });
         }
     }
     Ok(())

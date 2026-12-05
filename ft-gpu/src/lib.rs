@@ -44,7 +44,7 @@ const KERNELS: &[&str] = &[
     "mm_q4k", "mm_q6k", "mm_bf16", "mm_f32", "pair_q4k", "pair_q6k", "rmsnorm_g", "hc_init", "hc_lo", "hc_mean",
     "hc_combine", "swiglu", "moe_reduce", "gdn_conv", "gdn_prep", "gdn_rec128", "attn_prep", "attn_fwd", "ple_gate",
     "ple_conv", "gather_rows_f32", "mmkw_q4k", "mmkw_q6k", "mmkw_bf16", "mmkw_f32", "grp_q4k", "grp_q6k",
-    "scatter_rows_f32", "quant_q8", "mmq_q4k", "mmq_q6k", "grpq_q4k", "grpq_q6k", "gdn_rec_w",
+    "scatter_rows_f32", "quant_q8", "mmq_q4k", "mmq_q6k", "grpq_q4k", "grpq_q6k", "gdn_rec_w", "mmt_q4k", "mmt_q6k", "mmt_bf16", "mmt_f32", "grpt_q4k", "grpt_q6k",
 ];
 
 /// A kernel argument: device pointer, int or float.
@@ -180,6 +180,18 @@ impl Dev {
         Ok(())
     }
 
+    /// Page-lock an existing host range (e.g. a read-only GGUF mmap) so
+    /// `htod` from it is a true async DMA at full PCIe bandwidth.
+    pub fn register_host(&self, ptr: *const u8, len: usize) -> Result<()> {
+        let a = ptr as usize & !4095;
+        let e = (ptr as usize + len + 4095) & !4095;
+        let rc = unsafe { sys::cuMemHostRegister_v2(a as *mut _, e - a, sys::CU_MEMHOSTREGISTER_READ_ONLY) };
+        if rc != sys::CUresult::CUDA_SUCCESS && rc != sys::CUresult::CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED {
+            bail!("cuMemHostRegister failed: {rc:?}");
+        }
+        Ok(())
+    }
+
     pub fn sync(&self) -> Result<()> {
         self.stream.synchronize()?;
         self.stage_off.set(0);
@@ -274,6 +286,25 @@ impl Dev {
     /// Y[t][r] (+)= sum_c W[r][c] X[t][c] for t < n. Quantized weights go
     /// through int8 activations (dp4a); float weights through f32.
     pub fn mm(&self, w: &GW, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, accumulate: bool) -> Result<()> {
+        // prefill-sized batches: tensor-core tiles (weights dequantized once
+        // per 64 tokens instead of once per 8)
+        if n >= mmt_min() && w.k % 256 == 0 && x % 16 == 0 && ldx % 4 == 0 {
+            let name = match w.t {
+                WType::Q4K => Some("mmt_q4k"),
+                WType::Q6K => Some("mmt_q6k"),
+                WType::BF16 => Some("mmt_bf16"),
+                WType::F32 => Some("mmt_f32"),
+                _ => None,
+            };
+            if let Some(name) = name {
+                return self.launch(
+                    name,
+                    (w.rows.div_ceil(64) as u32, n.div_ceil(64) as u32, 1),
+                    128,
+                    &[A::P(w.p), A::P(0), A::P(0), A::P(0), A::P(x), A::I(ldx as i32), A::P(y), A::I(ldy as i32), A::I(w.k as i32), A::I(w.rows as i32), A::I(n as i32), A::I(accumulate as i32)],
+                );
+            }
+        }
         if matches!(w.t, WType::Q4K | WType::Q6K) && std::env::var("FT_F32MM").is_err() {
             anyhow::ensure!(n * w.k / 32 * Q8B <= Q8_SCRATCH, "q8 scratch too small");
             self.quant(x, ldx, n, w.k, self.q8)?;
@@ -312,4 +343,28 @@ impl Dev {
             ],
         )
     }
+
+    /// Grouped tensor-core product: group g multiplies weight `wptr[g]`
+    /// (rows x k, type t) with up to 32 activation rows `xr[g*32..]` of X,
+    /// writing Y rows `yr[g*32..]` (-1 = empty slot).
+    #[allow(clippy::too_many_arguments)]
+    pub fn grpt(&self, t: WType, wptr: u64, xr: u64, yr: u64, x: u64, ldx: usize, y: u64, ldy: usize, k: usize, rows: usize, groups: usize) -> Result<()> {
+        let name = match t {
+            WType::Q4K => "grpt_q4k",
+            WType::Q6K => "grpt_q6k",
+            t => bail!("ft-gpu: no grouped tensor-core kernel for {t:?}"),
+        };
+        self.launch(
+            name,
+            (rows.div_ceil(64) as u32, 1, groups as u32),
+            128,
+            &[A::P(0), A::P(wptr), A::P(xr), A::P(yr), A::P(x), A::I(ldx as i32), A::P(y), A::I(ldy as i32), A::I(k as i32), A::I(rows as i32), A::I(0), A::I(0)],
+        )
+    }
+}
+
+/// smallest batch that takes the tensor-core path (FT_MMT_MIN, default 32)
+pub fn mmt_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FT_MMT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
 }

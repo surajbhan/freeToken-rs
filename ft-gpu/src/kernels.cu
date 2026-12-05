@@ -927,3 +927,124 @@ extern "C" __global__ void gather_rows_f32(const float* src, const int* idx, flo
     const int r = blockIdx.x;
     for (int d = threadIdx.x; d < h; d += blockDim.x) dst[(size_t)r * h + d] = src[(size_t)idx[r] * h + d];
 }
+
+// ---- tensor-core tiled GEMM for prefill-sized n: a block dequantizes a
+// 64-row x 128-k weight tile to f16 in shared memory (reusing the per-lane
+// Deq structs, one warp per row), converts BN tokens of activations, and runs
+// WMMA 16x16x16 with f32 accumulation. Dense: tokens blockIdx.y*BN + j.
+// Grouped (xr != null): blockIdx.z picks weight wptr[g] and BN slots of
+// xr/yr (-1 = empty) -- the prefill form of the grouped expert kernels.
+#include <mma.h>
+#define TBR 64
+#define TKS 128
+#define TLD (TKS + 8)
+template <typename T, int BN>
+__device__ void mmt_body(const uint8_t* __restrict__ W0, const uint64_t* wptr, const int* xr, const int* yr,
+                         const float* __restrict__ X, int ldx, float* __restrict__ Y, int ldy, int k, int rows, int n,
+                         int beta) {
+    using namespace nvcuda;
+    constexpr int WR = BN == 64 ? 2 : 4;   // warps along rows
+    constexpr int FI = (TBR / WR) / 16;    // row fragments per warp
+    constexpr int FJ = (BN / (4 / WR)) / 16;  // token fragments per warp
+    __shared__ __align__(32) __half Ws[TBR * TLD];
+    __shared__ __align__(32) __half Xs[BN * TLD];
+    __shared__ __align__(32) float Cs[4][256];
+    __shared__ int xi[BN], yi[BN];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = blockIdx.x * TBR;
+    const int g = blockIdx.z;
+    const uint8_t* W = xr ? (const uint8_t*)wptr[g] : W0;
+    if (threadIdx.x < BN) {
+        const int j = threadIdx.x;
+        if (xr) {
+            xi[j] = xr[g * BN + j];
+            yi[j] = yr[g * BN + j];
+        } else {
+            const int t = blockIdx.y * BN + j;
+            xi[j] = t < n ? t : -1;
+            yi[j] = xi[j];
+        }
+    }
+    __syncthreads();
+    const int wr = warp % WR, wc = warp / WR;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[FI][FJ];
+#pragma unroll
+    for (int i = 0; i < FI; i++)
+#pragma unroll
+        for (int j = 0; j < FJ; j++) wmma::fill_fragment(acc[i][j], 0.f);
+    const size_t rb = (size_t)(k / 256) * T::BYTES;
+    for (int kk = 0; kk < k; kk += TKS) {
+        const int sb = kk / 256, hoff = kk % 256;
+        for (int rr = 0; rr < TBR / 4; rr++) {
+            const int lr = warp * (TBR / 4) + rr, row = r0 + lr;
+            __half* dst = Ws + lr * TLD;
+            if (row < rows) {
+                float v[8];
+                int idx[8];
+                T::deq(W + (size_t)row * rb + (size_t)sb * T::BYTES, lane, v, idx);
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const int e = idx[i] - hoff;
+                    if ((unsigned)e < TKS) dst[e] = __float2half(v[i]);
+                }
+            } else {
+#pragma unroll
+                for (int q = 0; q < 4; q++) dst[lane * 4 + q] = __float2half(0.f);
+            }
+        }
+        for (int s = threadIdx.x; s < BN * (TKS / 4); s += 128) {
+            const int j = s / (TKS / 4), c = (s % (TKS / 4)) * 4;
+            const int t = xi[j];
+            float4 f = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t >= 0) f = *(const float4*)(X + (size_t)t * ldx + kk + c);
+            __half2* d2 = (__half2*)(Xs + j * TLD + c);
+            d2[0] = __floats2half2_rn(f.x, f.y);
+            d2[1] = __floats2half2_rn(f.z, f.w);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < TKS; ks += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[FI];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b[FJ];
+#pragma unroll
+            for (int i = 0; i < FI; i++) wmma::load_matrix_sync(a[i], Ws + (wr * FI * 16 + i * 16) * TLD + ks, TLD);
+#pragma unroll
+            for (int j = 0; j < FJ; j++) wmma::load_matrix_sync(b[j], Xs + (wc * FJ * 16 + j * 16) * TLD + ks, TLD);
+#pragma unroll
+            for (int i = 0; i < FI; i++)
+#pragma unroll
+                for (int j = 0; j < FJ; j++) wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < FI; i++)
+#pragma unroll
+        for (int j = 0; j < FJ; j++) {
+            // Cs[c*16 + r] = C(row r, token c)
+            wmma::store_matrix_sync(Cs[warp], acc[i][j], 16, wmma::mem_col_major);
+            __syncwarp();
+            for (int e = lane; e < 256; e += 32) {
+                const int c = e / 16, r = e % 16;
+                const int row = r0 + wr * FI * 16 + i * 16 + r;
+                const int t = yi[wc * FJ * 16 + j * 16 + c];
+                if (row < rows && t >= 0) {
+                    float* p = Y + (size_t)t * ldy + row;
+                    *p = beta ? *p + Cs[warp][e] : Cs[warp][e];
+                }
+            }
+            __syncwarp();
+        }
+}
+#define MMT_KERNEL(NAME, T, BN)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(128)                                                              \
+        NAME(const uint8_t* W, const uint64_t* wptr, const int* xr, const int* yr, const float* X, int ldx, float* Y, \
+             int ldy, int k, int rows, int n, int beta) {                                                          \
+        mmt_body<T, BN>(W, wptr, xr, yr, X, ldx, Y, ldy, k, rows, n, beta);                                       \
+    }
+MMT_KERNEL(mmt_q4k, Q4K, 64)
+MMT_KERNEL(mmt_q6k, Q6K, 64)
+MMT_KERNEL(mmt_bf16, BF16, 64)
+MMT_KERNEL(mmt_f32, F32, 64)
+MMT_KERNEL(grpt_q4k, Q4K, 32)
+MMT_KERNEL(grpt_q6k, Q6K, 32)

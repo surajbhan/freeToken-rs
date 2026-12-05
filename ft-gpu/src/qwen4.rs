@@ -151,6 +151,15 @@ pub struct ExpertCache {
     pub hits: u64,
     pub misses: u64,
     pub admit_per_step: usize,
+    /// prefill: VRAM staging slots for uncached experts streamed over PCIe
+    /// (DMA from the page-locked mmap) instead of computed on the CPU
+    stream_base: u64,
+    pub stream_slots: usize,
+    pub streamed: u64,
+    /// cost model for the split: CPU seconds per (token, expert) pair
+    /// (EMA of measurements) and PCIe seconds per expert
+    cpu_pair_s: f64,
+    pcie_exp_s: f64,
 }
 
 pub struct Qwen4Gpu {
@@ -357,9 +366,9 @@ impl Qwen4Gpu {
             wd: a(pc * 2)?,
             xrow: a(pc)?,
             prow: a(pc)?,
-            g_x: a(8 * pc)?,
-            g_c: a(8 * pc)?,
-            g_p: a(8 * pc)?,
+            g_x: a((8 * pc).max(32 * (cfg.n_expert + pc / 32 + 1)))?,
+            g_c: a((8 * pc).max(32 * (cfg.n_expert + pc / 32 + 1)))?,
+            g_p: a((8 * pc).max(32 * (cfg.n_expert + pc / 32 + 1)))?,
             cpu_y: a(pc * h)?,
             cpu_i: a(pc)?,
             q8x: a(cap * h / 32 * crate::Q8B / 4 + 64)?,
@@ -380,6 +389,49 @@ impl Qwen4Gpu {
         let slot_bytes = (2 * gate_b + down_b + 255) / 256 * 256;
         let n_slots = ((cache_gb * 1e9) as usize / slot_bytes).min(cfg.n_layer * cfg.n_expert);
         let base = dev.alloc(n_slots * slot_bytes)?;
+        // page-lock the expert tensors (read-only mmap) for direct DMA, then
+        // staging slots for prefill streaming
+        let mut stream_slots: usize = std::env::var("FT_STREAM_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        let mut stream_base = 0;
+        let mut pcie_exp_s = 0.0;
+        if stream_slots > 0 {
+            let t = std::time::Instant::now();
+            let pinned = layers.iter().try_for_each(|l| -> Result<()> {
+                for w in [&l.eh.gate, &l.eh.up, &l.eh.down] {
+                    dev.register_host(w.data().as_ptr(), w.bytes())?;
+                }
+                Ok(())
+            });
+            match pinned {
+                Ok(()) => {
+                    stream_base = dev.alloc(stream_slots * slot_bytes)?;
+                    // measure PCIe cost per expert
+                    dev.sync()?;
+                    let t1 = std::time::Instant::now();
+                    let reps = stream_slots.min(32);
+                    for i in 0..reps {
+                        let eh = &layers[i % layers.len()].eh;
+                        let dst = stream_base + (i * slot_bytes) as u64;
+                        dev.htod(dst, eh.gate.rows_view(i * ff, ff).data())?;
+                        dev.htod(dst + gate_b as u64, eh.up.rows_view(i * ff, ff).data())?;
+                        dev.htod(dst + 2 * gate_b as u64, eh.down.rows_view(i * h, h).data())?;
+                    }
+                    dev.sync()?;
+                    pcie_exp_s = t1.elapsed().as_secs_f64() / reps as f64;
+                    eprintln!(
+                        "ft-gpu qwen4: pinned expert weights in {:.1}s; {} streaming slots, {:.2} ms/expert ({:.1} GB/s)",
+                        t.elapsed().as_secs_f64(),
+                        stream_slots,
+                        pcie_exp_s * 1e3,
+                        slot_bytes as f64 / pcie_exp_s / 1e9
+                    );
+                }
+                Err(e) => {
+                    eprintln!("ft-gpu qwen4: cannot pin expert weights ({e}); prefill streaming off");
+                    stream_slots = 0;
+                }
+            }
+        }
         let cache = ExpertCache {
             slot_bytes,
             gate_off: 0,
@@ -392,6 +444,11 @@ impl Qwen4Gpu {
             hits: 0,
             misses: 0,
             admit_per_step: 4,
+            stream_base,
+            stream_slots,
+            streamed: 0,
+            cpu_pair_s: 15e-6,
+            pcie_exp_s,
         };
         let embd = wmat(&g, "token_embd.weight")?;
         let ple_table = if cfg.ple_layer.is_some() { Some(wmat(&g, "per_layer_token_embd.weight")?) } else { None };
@@ -799,21 +856,69 @@ impl Qwen4Gpu {
                 }
             }
         }
+        // prefill: stream the uncached experts with the most tokens over PCIe
+        // while the CPU takes the long tail, balancing the two estimated times
+        let tc = n >= crate::mmt_min();
+        let mut strm: Vec<(usize, Vec<(i32, i32)>)> = Vec::new();
+        if tc && self.cache.stream_slots > 0 && !cpu.is_empty() {
+            let mut cnt = vec![0usize; ne];
+            cpu.iter().for_each(|&(_, _, e)| cnt[e] += 1);
+            let mut order: Vec<usize> = (0..ne).filter(|&e| cnt[e] > 0).collect();
+            order.sort_by(|&a, &b| cnt[b].cmp(&cnt[a]));
+            let (cp, pe) = (self.cache.cpu_pair_s, self.cache.pcie_exp_s);
+            let mut cpu_t = cpu.len() as f64 * cp;
+            let mut pcie_t = 0.0;
+            let mut take = vec![false; ne];
+            for &e in order.iter().take(self.cache.stream_slots) {
+                let (nc, np) = (cpu_t - cnt[e] as f64 * cp, pcie_t + pe);
+                if nc.max(np) >= cpu_t.max(pcie_t) {
+                    break;
+                }
+                take[e] = true;
+                strm.push((e, Vec::new()));
+                cpu_t = nc;
+                pcie_t = np;
+            }
+            if !strm.is_empty() {
+                let mut slot_of = vec![usize::MAX; ne];
+                strm.iter().enumerate().for_each(|(i, (e, _))| slot_of[*e] = i);
+                cpu.retain(|&(p, t, e)| {
+                    if take[e] {
+                        strm[slot_of[e]].1.push((t as i32, p as i32));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        let nstrm: usize = strm.iter().map(|(_, v)| v.len()).sum();
+        self.cache.streamed += nstrm as u64;
         self.cache.hits += ngpu as u64;
-        self.cache.misses += cpu.len() as u64;
+        self.cache.misses += (cpu.len() + nstrm) as u64;
         let (mut wg, mut wu, mut wd) = (Vec::new(), Vec::new(), Vec::new());
         let (mut gx, mut gc, mut gpo) = (Vec::new(), Vec::new(), Vec::new());
         let mut c = 0i32; // compacted activation row
-        for (e, v) in by_e.iter().enumerate() {
-            if v.is_empty() {
-                continue;
+        // prefill: 32-token groups on tensor cores; decode: 8-token dp4a groups
+        let gs = if tc { 32 } else { 8 };
+        let sbase = self.cache.stream_base;
+        let lists = by_e
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(e, v)| (base + self.cache.map[li][e] as u64 * sb, v))
+            .chain(strm.iter().enumerate().map(|(i, (_, v))| (sbase + i as u64 * sb, v)));
+        let mut ng1 = 0; // groups of cached experts (the streamed ones follow)
+        let n_cached = by_e.iter().filter(|v| !v.is_empty()).count();
+        for (gi, (b, v)) in lists.enumerate() {
+            if gi == n_cached {
+                ng1 = wg.len();
             }
-            let b = base + self.cache.map[li][e] as u64 * sb;
-            for chunk in v.chunks(8) {
+            for chunk in v.chunks(gs) {
                 wg.push(b + go);
                 wu.push(b + uo);
                 wd.push(b + dof);
-                for j in 0..8 {
+                for j in 0..gs {
                     if let Some(&(t, p)) = chunk.get(j) {
                         gx.push(t);
                         gc.push(c);
@@ -828,6 +933,9 @@ impl Qwen4Gpu {
             }
         }
         let ng = wg.len();
+        if strm.is_empty() {
+            ng1 = ng;
+        }
         self.mark(6, &mut tg);
         let d = &self.dev;
         let s = &self.sc;
@@ -838,52 +946,96 @@ impl Qwen4Gpu {
             d.put(s.g_x, &gx)?;
             d.put(s.g_c, &gc)?;
             d.put(s.g_p, &gpo)?;
-            let grid = (ff.div_ceil(4) as u32, ng as u32, 1);
-            d.quant(s.cur, h, n, h, s.q8x)?;
-            d.launch("grpq_q4k", grid, 128, &[A::P(s.wg), A::P(s.g_x), A::P(s.g_c), A::P(s.q8x), A::P(s.gp), A::I(ff as i32), A::I(h as i32), A::I(ff as i32)])?;
-            d.launch("grpq_q4k", grid, 128, &[A::P(s.wu), A::P(s.g_x), A::P(s.g_c), A::P(s.q8x), A::P(s.up), A::I(ff as i32), A::I(h as i32), A::I(ff as i32)])?;
-            d.launch("swiglu", (c as u32, 1, 1), 256, &[A::P(s.gp), A::P(s.up), A::I(ff as i32), A::P(s.ap), A::I(ff as i32), A::I(ff as i32)])?;
-            d.quant(s.ap, ff, c as usize, ff, s.q8a)?;
-            // down: activation row c -> output row p (the pair) of yp
-            let dn = if self.layers[li].down_t == WType::Q6K { "grpq_q6k" } else { "grpq_q4k" };
-            d.launch(dn, (h.div_ceil(4) as u32, ng as u32, 1), 128, &[A::P(s.wd), A::P(s.g_c), A::P(s.g_p), A::P(s.q8a), A::P(s.yp), A::I(h as i32), A::I(ff as i32), A::I(h as i32)])?;
+            let dt = self.layers[li].down_t;
+            if tc {
+                let gt = self.layers[li].eh.gate.t;
+                if ng1 > 0 {
+                    d.grpt(gt, s.wg, s.g_x, s.g_c, s.cur, h, s.gp, ff, h, ff, ng1)?;
+                    d.grpt(gt, s.wu, s.g_x, s.g_c, s.cur, h, s.up, ff, h, ff, ng1)?;
+                }
+                if ng > ng1 {
+                    // DMA the streamed experts behind the cached work, then their groups
+                    let eh = &self.layers[li].eh;
+                    let (go, uo, dof) = (self.cache.gate_off as u64, self.cache.up_off as u64, self.cache.down_off as u64);
+                    for (i, (e, _)) in strm.iter().enumerate() {
+                        let dst = sbase + i as u64 * sb;
+                        d.htod(dst + go, eh.gate.rows_view(e * ff, ff).data())?;
+                        d.htod(dst + uo, eh.up.rows_view(e * ff, ff).data())?;
+                        d.htod(dst + dof, eh.down.rows_view(e * h, h).data())?;
+                    }
+                    let (o8, o4) = ((ng1 * 8) as u64, (ng1 * gs * 4) as u64);
+                    d.grpt(gt, s.wg + o8, s.g_x + o4, s.g_c + o4, s.cur, h, s.gp, ff, h, ff, ng - ng1)?;
+                    d.grpt(gt, s.wu + o8, s.g_x + o4, s.g_c + o4, s.cur, h, s.up, ff, h, ff, ng - ng1)?;
+                }
+                d.launch("swiglu", (c as u32, 1, 1), 256, &[A::P(s.gp), A::P(s.up), A::I(ff as i32), A::P(s.ap), A::I(ff as i32), A::I(ff as i32)])?;
+                d.grpt(dt, s.wd, s.g_c, s.g_p, s.ap, ff, s.yp, h, ff, h, ng)?;
+            } else {
+                let grid = (ff.div_ceil(4) as u32, ng as u32, 1);
+                d.quant(s.cur, h, n, h, s.q8x)?;
+                d.launch("grpq_q4k", grid, 128, &[A::P(s.wg), A::P(s.g_x), A::P(s.g_c), A::P(s.q8x), A::P(s.gp), A::I(ff as i32), A::I(h as i32), A::I(ff as i32)])?;
+                d.launch("grpq_q4k", grid, 128, &[A::P(s.wu), A::P(s.g_x), A::P(s.g_c), A::P(s.q8x), A::P(s.up), A::I(ff as i32), A::I(h as i32), A::I(ff as i32)])?;
+                d.launch("swiglu", (c as u32, 1, 1), 256, &[A::P(s.gp), A::P(s.up), A::I(ff as i32), A::P(s.ap), A::I(ff as i32), A::I(ff as i32)])?;
+                d.quant(s.ap, ff, c as usize, ff, s.q8a)?;
+                // down: activation row c -> output row p (the pair) of yp
+                let dn = if dt == WType::Q6K { "grpq_q6k" } else { "grpq_q4k" };
+                d.launch(dn, (h.div_ceil(4) as u32, ng as u32, 1), 128, &[A::P(s.wd), A::P(s.g_c), A::P(s.g_p), A::P(s.q8a), A::P(s.yp), A::I(h as i32), A::I(ff as i32), A::I(h as i32)])?;
+            }
         }
         self.mark(7, &mut tg);
         // CPU experts (overlapping the GPU work queued above)
         let t_cpu = std::time::Instant::now();
         if !cpu.is_empty() {
             let eh = &self.layers[li].eh;
-            let xq: Vec<QAct> = (0..n).into_par_iter().map(|t| QAct::quantize(&cur[t * h..(t + 1) * h])).collect();
+            let kq = std::env::var_os("FT_OLDCPU").is_none() && ft_cpu::gemm::supported(eh.gate.t) && ft_cpu::gemm::supported(eh.up.t) && ft_cpu::gemm::supported(eh.down.t);
             let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
             for &(p, t, e) in &cpu {
                 by_e.entry(e).or_default().push((p, t));
             }
             let es: Vec<(usize, Vec<(usize, usize)>)> = by_e.into_iter().collect();
-            let mut jobs: Vec<(WMat, Vec<&QAct>)> = Vec::with_capacity(2 * es.len());
-            for (e, v) in &es {
-                let xs: Vec<&QAct> = v.iter().map(|&(_, t)| &xq[t]).collect();
-                jobs.push((eh.gate.rows_view(e * ff, ff), xs.clone()));
-                jobs.push((eh.up.rows_view(e * ff, ff), xs));
-            }
-            let mut gu: Vec<Vec<Vec<f32>>> = vec![Vec::new(); jobs.len()];
-            ft_cpu::matmul_multi(&jobs, &mut gu);
-            let acts: Vec<Vec<QAct>> = (0..es.len())
-                .into_par_iter()
-                .map(|j| {
-                    gu[2 * j]
-                        .iter()
-                        .zip(&gu[2 * j + 1])
-                        .map(|(g, u)| {
-                            let a: Vec<f32> = g.iter().zip(u).map(|(&g, &u)| g / (1.0 + (-g).exp()) * u).collect();
-                            QAct::quantize(&a)
-                        })
-                        .collect()
-                })
-                .collect();
-            let jobs: Vec<(WMat, Vec<&QAct>)> =
-                es.iter().zip(&acts).map(|((e, _), a)| (eh.down.rows_view(e * h, h), a.iter().collect())).collect();
-            let mut ys: Vec<Vec<Vec<f32>>> = vec![Vec::new(); jobs.len()];
-            ft_cpu::matmul_multi(&jobs, &mut ys);
+            let swiglu = |g: &[f32], u: &[f32]| -> Vec<f32> { g.iter().zip(u).map(|(&g, &u)| g / (1.0 + (-g).exp()) * u).collect() };
+            let ys: Vec<Vec<Vec<f32>>> = if kq {
+                // q8_K integer GEMM (scales folded into madd)
+                use ft_cpu::gemm::{gemm_multi, Q8K};
+                let mut need = vec![false; n];
+                es.iter().for_each(|(_, v)| v.iter().for_each(|&(_, t)| need[t] = true));
+                let xq: Vec<Option<Q8K>> = (0..n).into_par_iter().map(|t| need[t].then(|| Q8K::quantize(&cur[t * h..(t + 1) * h]))).collect();
+                let mut jobs: Vec<(WMat, Vec<&Q8K>)> = Vec::with_capacity(2 * es.len());
+                for (e, v) in &es {
+                    let xs: Vec<&Q8K> = v.iter().map(|&(_, t)| xq[t].as_ref().unwrap()).collect();
+                    jobs.push((eh.gate.rows_view(e * ff, ff), xs.clone()));
+                    jobs.push((eh.up.rows_view(e * ff, ff), xs));
+                }
+                let mut gu: Vec<Vec<Vec<f32>>> = vec![Vec::new(); jobs.len()];
+                gemm_multi(&jobs, &mut gu);
+                let acts: Vec<Vec<Q8K>> = (0..es.len())
+                    .into_par_iter()
+                    .map(|j| gu[2 * j].iter().zip(&gu[2 * j + 1]).map(|(g, u)| Q8K::quantize(&swiglu(g, u))).collect())
+                    .collect();
+                let jobs: Vec<(WMat, Vec<&Q8K>)> =
+                    es.iter().zip(&acts).map(|((e, _), a)| (eh.down.rows_view(e * h, h), a.iter().collect())).collect();
+                let mut ys: Vec<Vec<Vec<f32>>> = vec![Vec::new(); jobs.len()];
+                gemm_multi(&jobs, &mut ys);
+                ys
+            } else {
+                let xq: Vec<QAct> = (0..n).into_par_iter().map(|t| QAct::quantize(&cur[t * h..(t + 1) * h])).collect();
+                let mut jobs: Vec<(WMat, Vec<&QAct>)> = Vec::with_capacity(2 * es.len());
+                for (e, v) in &es {
+                    let xs: Vec<&QAct> = v.iter().map(|&(_, t)| &xq[t]).collect();
+                    jobs.push((eh.gate.rows_view(e * ff, ff), xs.clone()));
+                    jobs.push((eh.up.rows_view(e * ff, ff), xs));
+                }
+                let mut gu: Vec<Vec<Vec<f32>>> = vec![Vec::new(); jobs.len()];
+                ft_cpu::matmul_multi(&jobs, &mut gu);
+                let acts: Vec<Vec<QAct>> = (0..es.len())
+                    .into_par_iter()
+                    .map(|j| gu[2 * j].iter().zip(&gu[2 * j + 1]).map(|(g, u)| QAct::quantize(&swiglu(g, u))).collect())
+                    .collect();
+                let jobs: Vec<(WMat, Vec<&QAct>)> =
+                    es.iter().zip(&acts).map(|((e, _), a)| (eh.down.rows_view(e * h, h), a.iter().collect())).collect();
+                let mut ys: Vec<Vec<Vec<f32>>> = vec![Vec::new(); jobs.len()];
+                ft_cpu::matmul_multi(&jobs, &mut ys);
+                ys
+            };
             // one packed upload, scattered to the pair rows on the device
             let mut rows = Vec::with_capacity(cpu.len() * h);
             let mut idx = Vec::with_capacity(cpu.len());
@@ -897,7 +1049,11 @@ impl Qwen4Gpu {
             self.dev.put(self.sc.cpu_i, &idx)?;
             self.dev.launch("scatter_rows_f32", (idx.len() as u32, 1, 1), 256, &[A::P(self.sc.cpu_y), A::P(self.sc.cpu_i), A::P(self.sc.yp), A::I(h as i32)])?;
         }
-        self.prof[2] += t_cpu.elapsed().as_secs_f64();
+        let dt_cpu = t_cpu.elapsed().as_secs_f64();
+        self.prof[2] += dt_cpu;
+        if cpu.len() >= 64 {
+            self.cache.cpu_pair_s = 0.8 * self.cache.cpu_pair_s + 0.2 * dt_cpu / cpu.len() as f64;
+        }
         self.mark(8, &mut tg);
         let d = &self.dev;
         let s = &self.sc;
@@ -922,13 +1078,15 @@ impl Qwen4Gpu {
         let c = &self.cache;
         let tot = (c.hits + c.misses).max(1);
         format!(
-            "forward {:.2}s  moe-sync {:.2}s  cpu-experts {:.2}s  hit-rate {:.1}% ({} hits / {} misses)",
+            "forward {:.2}s  moe-sync {:.2}s  cpu-experts {:.2}s  hit-rate {:.1}% ({} hits / {} misses, {} streamed; cpu {:.1}us/pair)",
             self.prof[0],
             self.prof[1],
             self.prof[2],
             100.0 * c.hits as f64 / tot as f64,
             c.hits,
-            c.misses
+            c.misses,
+            c.streamed,
+            c.cpu_pair_s * 1e6
         ) + &if self.gprof_on {
             const N: [&str; 12] = ["prep", "hcmix-attn", "deltanet", "attention", "combine+hcmix-ffn", "router+shared", "route-host", "gpu-experts", "cpu-experts", "upload+reduce", "head", "rebalance"];
             let g = self.gprof.borrow();

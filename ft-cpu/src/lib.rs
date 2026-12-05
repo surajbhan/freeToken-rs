@@ -4,6 +4,7 @@
 //! them.
 
 pub mod dot;
+pub mod gemm;
 pub mod quant;
 
 pub use dot::{detect, Isa};
