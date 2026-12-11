@@ -68,6 +68,8 @@ pub struct Dev {
     /// par windows (dispatches inside one need no ordering among themselves)
     conc: bool,
     par: Cell<u32>,
+    /// big-n GEMM / grouped tiles of 2x2 simdgroups (FT_MMX=0 disables)
+    mmx: bool,
     /// split-k for few-tile long-k GEMMs (FT_SPLITK=1; atomic adds make the
     /// results run-to-run nondeterministic, for ~2% prefill)
     splitk: bool,
@@ -135,6 +137,7 @@ impl Dev {
             old_mv: std::env::var("FT_OLDMV").map_or(false, |v| v == "1"),
             conc: std::env::var("FT_METAL_CONC").map_or(true, |v| v != "0"),
             par: Cell::new(0),
+            mmx: std::env::var("FT_MMX").map_or(true, |v| v != "0"),
             splitk: std::env::var("FT_SPLITK").map_or(false, |v| v == "1"),
             mv_rows: mv_r * mv_nsg,
             mv_threads: 32 * mv_nsg as u32,
@@ -464,6 +467,16 @@ impl Dev {
         // simdgroup-matrix tiles from a few tokens up (FT_SG_MIN, default 3)
         // (few-row matrices keep the split-k path for small batches: the
         // 64-row tiles would leave most of the GPU idle)
+        // big n: 64x64 tiles of 2x2 simdgroups (FT_MMX=0: the older 64-row
+        // tiles)
+        if n > 64 && x % 16 == 0 && ldx % 4 == 0 && self.mmx {
+            return self.launch(
+                &format!("mmx_{sfx}"),
+                (w.rows.div_ceil(64) as u32, n.div_ceil(64) as u32, 1),
+                128,
+                &[A::P(w.p), A::P(x), A::I(ldx as i32), A::P(y), A::I(ldy as i32), A::I(w.k as i32), A::I(w.rows as i32), A::I(n as i32), A::I(accumulate as i32)],
+            );
+        }
         if n >= self.sg_min && (w.rows >= 1024 || n > 16) && x % 16 == 0 && ldx % 4 == 0 {
             let tt = if n > 16 { 64 } else { 8 };
             // few output tiles over a long k: split k across grid z (atomic
@@ -547,6 +560,7 @@ impl Dev {
     pub fn grpn(&self, t: WType, slots: usize, wptr: u64, wptr2: u64, xr: u64, yr: u64, x: u64, ldx: usize, y: u64, y2: u64, ldy: usize, k: usize, rows: usize, groups: usize, ng: u64) -> Result<()> {
         let (name, gx, thr) = match slots {
             8 => (format!("grpv_{}", tsfx(t)?), rows.div_ceil(self.mv_rows * mv_groups(k)), self.mv_threads),
+            16 | 32 if self.mmx => (format!("grpx{slots}_{}", tsfx(t)?), rows.div_ceil(128), 128),
             16 | 32 => (format!("grps{slots}_{}", tsfx(t)?), rows.div_ceil(64), 128),
             _ => bail!("grpn: {slots} slots per group"),
         };

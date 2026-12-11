@@ -91,10 +91,26 @@ fn main() -> anyhow::Result<()> {
             let ids: Vec<u32> = tok.encode(&std::fs::read_to_string(arg("file", ""))?).into_iter().take(n).collect();
             let e: Vec<(usize, u32)> = ids.iter().map(|&t| (0, t)).collect();
             let want = vec![true; ids.len()];
+            let layers = std::env::var("FT_DUMP").is_ok();
+            if layers {
+                m.dump.replace(Some(Vec::new()));
+            }
             let lg = m.forward(&e, &want)?;
+            let dg = m.dump.take();
             drop(m);
             let mut cpu = ft_llm::qwen4::Qwen4::load(g.clone(), 1, n + 8)?;
+            if layers {
+                cpu.dump = Some(Vec::new());
+            }
             let lc = cpu.forward(&e, &want)?;
+            // FT_DUMP=1: relative L2 distance of the residual after each block
+            if let (Some(dg), Some(dc)) = (dg, cpu.dump.take()) {
+                for (i, (a, b)) in dg.iter().zip(&dc).enumerate() {
+                    let num: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+                    let den: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
+                    println!("layer {:>2} {:<5} rel err {:.2e}", i / 2, if i % 2 == 0 { "mixer" } else { "moe" }, (num / den.max(1e-30)).sqrt());
+                }
+            }
             let (mut agree, mut maxd, mut nll_g, mut nll_c) = (0, 0f32, 0f64, 0f64);
             for i in 0..ids.len() {
                 if argmax(&lg[i]) == argmax(&lc[i]) {

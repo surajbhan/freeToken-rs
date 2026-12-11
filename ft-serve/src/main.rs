@@ -6,7 +6,7 @@
 //!
 //! Configuration: `key=value` args or FT_<KEY> env vars (args win):
 //!   model=/models/x.gguf  port=8000  host=0.0.0.0  batch=8  ctx=8192
-//!   chunk=64 (prefill tokens per step)  threads=<cores>  name=<served id>
+//!   chunk=64 (prefill tokens per step; 512 with metal)  threads=<cores>  name=<served id>
 //!   think=0 (default for enable_thinking)  api_key=<bearer token>
 //!   max_tokens=2048 (default completion budget)
 
@@ -14,6 +14,8 @@ mod chat;
 mod engine;
 #[cfg(feature = "cuda")]
 mod gpu;
+#[cfg(any(feature = "cuda", feature = "metal"))]
+mod qwen4gpu;
 mod scheduler;
 
 use axum::{
@@ -396,7 +398,9 @@ fn main() -> anyhow::Result<()> {
     let host = opt("host").unwrap_or_else(|| "0.0.0.0".into());
     let batch: usize = opt_or("batch", 8);
     let ctx: usize = opt_or("ctx", 8192);
-    let chunk: usize = opt_or("chunk", 64);
+    // prefill tokens per step: larger on Metal, where prompt GEMMs need
+    // wide batches (a step stalls decoding sequences for its duration)
+    let chunk: usize = opt_or("chunk", if cfg!(feature = "metal") { 512 } else { 64 });
     let name = opt("name").unwrap_or_else(|| {
         std::path::Path::new(&path).file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string()
     });
@@ -406,10 +410,10 @@ fn main() -> anyhow::Result<()> {
     let template = ChatTemplate::from_gguf(&g)?;
     let arch = g.arch().to_string();
     let (engine, codec): (Box<dyn engine::Engine>, Arc<dyn Codec>) = match arch.as_str() {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         "qwen4exp" if opt("device").as_deref() != Some("cpu") => {
             let tok = Arc::new(ft_llm::bpe::BpeTokenizer::from_gguf(&g)?);
-            (gpu::load_qwen4(g.clone(), batch, ctx, chunk)?, tok)
+            (qwen4gpu::load_qwen4(g.clone(), batch, ctx, chunk)?, tok)
         }
         "qwen35" | "qwen4exp" | "inkling2" | "inkling2_loop" => {
             let tok = Arc::new(ft_llm::bpe::BpeTokenizer::from_gguf(&g)?);

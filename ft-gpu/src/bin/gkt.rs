@@ -26,6 +26,24 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    // peak=1: simdgroup-MMA throughput ceiling (half and float operands)
+    if std::env::args().any(|a| a == "peak=1") {
+        let out = dev.alloc(4096)?;
+        let iters = 4096;
+        for k in ["mma_peak_h", "mma_peak_f"] {
+            for &tgs in &[160u32, 640] {
+                dev.launch(k, (tgs, 1, 1), 256, &[ft_gpu::A::P(out), ft_gpu::A::I(iters)])?;
+                dev.sync()?;
+                let t = std::time::Instant::now();
+                dev.launch(k, (tgs, 1, 1), 256, &[ft_gpu::A::P(out), ft_gpu::A::I(iters)])?;
+                dev.sync()?;
+                let dt = t.elapsed().as_secs_f64();
+                let flop = tgs as f64 * 8.0 * iters as f64 * 16.0 * 1024.0;
+                println!("{k} {tgs} threadgroups: {:.2} TFLOP/s", flop / dt / 1e12);
+            }
+        }
+        return Ok(());
+    }
     // ls=<prefix>: tensors (type, dims, MB) whose names start with prefix
     if let Some(pre) = std::env::args().find_map(|a| a.strip_prefix("ls=").map(str::to_string)) {
         let mut names: Vec<&String> = g.tensors.keys().filter(|n| n.starts_with(&pre)).collect();

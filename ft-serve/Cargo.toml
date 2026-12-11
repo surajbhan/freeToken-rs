@@ -6,8 +6,10 @@ description = "OpenAI-compatible inference server for freeToken-rs engines"
 
 [features]
 default = []
-# GPU MoE-offload engine (Gemma-4) — needs nvcc at build time
+# GPU engines on NVIDIA: Gemma-4 MoE offload + Qwen4 hybrid (needs nvcc)
 cuda = ["dep:ft-model", "dep:cudarc", "dep:ft-gpu"]
+# Apple silicon: Qwen4 on Metal (ft-gpu's macOS backend)
+metal = ["dep:ft-gpu"]
 
 [dependencies]
 ft-cpu = { path = "../ft-cpu" }

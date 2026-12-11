@@ -238,6 +238,8 @@ pub struct Qwen4 {
     inv_freq: Vec<f32>,
     pub slots: Vec<SlotState>,
     pub max_seq: usize,
+    /// debug: when Some, the residual [n][hc*h] after every mixer and MoE
+    pub dump: Option<Vec<Vec<f32>>>,
 }
 
 fn wmat(g: &Gguf, name: &str) -> Result<WMat> {
@@ -356,7 +358,7 @@ impl Qwen4 {
         let hc_head = hcw(&g, "output_hc_norm.weight", "output_hc_down.weight", "", "output_hc_up.weight")?;
         let ple_table = if cfg.ple_layer.is_some() { Some(wmat(&g, "per_layer_token_embd.weight")?) } else { None };
         let inv_freq = (0..cfg.n_rot / 2).map(|i| cfg.rope_base.powf(-2.0 * i as f32 / cfg.n_rot as f32)).collect();
-        let mut m = Self { embd, lm_head, hc_head, ple_table, layers, inv_freq, slots: Vec::new(), max_seq, cfg, _g: g };
+        let mut m = Self { embd, lm_head, hc_head, ple_table, layers, inv_freq, slots: Vec::new(), max_seq, cfg, _g: g, dump: None };
         for _ in 0..max_batch {
             let s = m.new_slot();
             m.slots.push(s);
@@ -511,9 +513,15 @@ impl Qwen4 {
                 o
             };
             hc_combine(&mut res, &out, &inj, h);
+            if let Some(d) = &mut self.dump {
+                d.push(res.concat());
+            }
             let (cur, inj) = self.hc_mix(&c, &self.layers[li].hc_ffn, &res);
             let out = self.moe(&c, li, &cur);
             hc_combine(&mut res, &out, &inj, h);
+            if let Some(d) = &mut self.dump {
+                d.push(res.concat());
+            }
         }
         for (&(s, _), &p) in entries.iter().zip(&pos) {
             self.slots[s].pos = self.slots[s].pos.max(p + 1);

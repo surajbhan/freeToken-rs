@@ -249,6 +249,8 @@ pub struct Qwen4Gpu {
     pub prof: [f64; 4],
     gprof_on: bool,
     gprof: std::cell::RefCell<[f64; 12]>,
+    /// debug: when Some, the residual [n][hc*h] after every mixer and MoE
+    pub dump: std::cell::RefCell<Option<Vec<Vec<f32>>>>,
 }
 
 /// FT_FA_MIN: smallest single-sequence step that uses flash attention (0 = never)
@@ -684,6 +686,7 @@ impl Qwen4Gpu {
             cache,
             prof: [0.0; 4],
             gprof_on: std::env::var("FT_GPROF").map_or(false, |v| v == "1"),
+            dump: std::cell::RefCell::new(None),
             gprof: Default::default(),
             cfg,
         };
@@ -880,6 +883,18 @@ impl Qwen4Gpu {
         rows
     }
 
+    /// Debug: copy the residual of the step's `n` rows into `dump`.
+    fn dump_res(&self, n: usize) -> Result<()> {
+        if self.dump.borrow().is_none() {
+            return Ok(());
+        }
+        let mut v = vec![0f32; n * self.cfg.hc * self.cfg.hidden];
+        self.dev.dtoh(self.sc.res, &mut v)?;
+        self.dev.sync()?;
+        self.dump.borrow_mut().as_mut().unwrap().push(v);
+        Ok(())
+    }
+
     /// HC mix of `n` residual rows at `res` -> cur [n][h] (and inj [n][hc]).
     fn hc_mix(&self, w: &HcG, res: u64, n: usize, cur: u64) -> Result<()> {
         let c = &self.cfg;
@@ -1003,6 +1018,9 @@ impl Qwen4Gpu {
                 MixG::Attn(w) => self.full_attn(w, lw.sub, n, n_tiles, longest_run, max_pos)?,
             }
             d.launch("hc_combine", (n as u32, 1, 1), 256, &[A::P(s.res), A::P(s.out), A::P(s.inj), A::I(h as i32), A::I(hc as i32)])?;
+            self.dump_res(n)?;
+            let d = &self.dev;
+            let s = &self.sc;
             // ---- MoE
             self.mark(if matches!(lw.mix, MixG::Lin(_)) { 2 } else { 3 }, &mut tg);
             self.hc_mix(&lw.hc_ffn, s.res, n, s.cur)?;
@@ -1015,6 +1033,7 @@ impl Qwen4Gpu {
                 let d = &self.dev;
                 let s = &self.sc;
                 d.launch("hc_combine", (n as u32, 1, 1), 256, &[A::P(s.res), A::P(s.out), A::P(s.inj), A::I(h as i32), A::I(hc as i32)])?;
+                self.dump_res(n)?;
                 continue;
             }
             d.mm(&lw.router, s.cur, h, s.logits_r, c.n_expert, n, false)?;
@@ -1037,6 +1056,7 @@ impl Qwen4Gpu {
             let d = &self.dev;
             let s = &self.sc;
             d.launch("hc_combine", (n as u32, 1, 1), 256, &[A::P(s.res), A::P(s.out), A::P(s.inj), A::I(h as i32), A::I(hc as i32)])?;
+            self.dump_res(n)?;
         }
         for (i, &(sl, _)) in entries.iter().enumerate() {
             self.pos[sl] = self.pos[sl].max(pos[i] as usize + 1);
