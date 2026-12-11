@@ -162,6 +162,7 @@ struct Scratch {
     /// GPU routing (unified memory): selected expert per pair, group count
     sel: u64,
     ngd: u64,
+    rk: u64,
     // per-entry metadata
     slot: u64,
     pos: u64,
@@ -571,6 +572,7 @@ impl Qwen4Gpu {
             pw: a(pc)?,
             sel: a(pc)?,
             ngd: a(1)?,
+            rk: a(pc)?,
             slot: a(cap)?,
             pos: a(cap)?,
             runs: a(3 * cap)?,
@@ -1103,9 +1105,9 @@ impl Qwen4Gpu {
         let fa_ok = 64 % (nh / nkv) == 0;
         // tensor-core flash attention; each query tile packs up to 64/G
         // consecutive tokens of one sequence x the G query heads of a KV head
-        let (fa_grid, fa_block, fa_smem) = d.fa_launch(n_tiles, nh, nkv);
+        let (fa_name, fa_grid, fa_block, fa_smem) = d.fa_launch(n_tiles, nh, nkv, longest_run);
         let fa = |l: u64, cnt: u64, bm: u64, w: usize, lmax: usize| -> Result<()> {
-            d.launch_smem("attn_fa256", fa_grid, fa_block, fa_smem, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(n as i32), A::I(nh as i32), A::I(nkv as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o), A::P(s.tiles), A::P(l), A::I(lmax as i32), A::P(cnt), A::P(bm), A::I(w as i32), A::P(self.ksc[ai]), A::P(self.vsc[ai])])?;
+            d.launch_smem(fa_name, fa_grid, fa_block, fa_smem, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(n as i32), A::I(nh as i32), A::I(nkv as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o), A::P(s.tiles), A::P(l), A::I(lmax as i32), A::P(cnt), A::P(bm), A::I(w as i32), A::P(self.ksc[ai]), A::P(self.vsc[ai])])?;
             if self.kv_q4 {
                 d.launch("attn_unrot", (n as u32, nh as u32, 1), 256, &[A::P(s.o), A::P(s.big), A::I(ldq as i32), A::I(nh as i32), A::P(self.tq_signs)])?;
             }
@@ -1162,7 +1164,6 @@ impl Qwen4Gpu {
         d.launch("moe_route", (n as u32, 1, 1), 256, &[A::P(s.logits_r), A::I(ne as i32), A::I(topk as i32), A::P(s.sel), A::P(s.pw), A::P(s.pidx)])?;
         d.par_end();
         let p = n * topk;
-        anyhow::ensure!(p <= 8192, "GPU routing handles up to 8192 (token, expert) pairs per step");
         // slots per expert group: GEMV-style 8 for a few tokens, then MMA
         // groups sized to the expected pairs per expert (less padding)
         let gs = if n < crate::mmt_min() {
@@ -1180,7 +1181,7 @@ impl Qwen4Gpu {
             "moe_group",
             (1, 1, 1),
             1024,
-            &[A::P(s.sel), A::I(p as i32), A::I(ne as i32), A::I(gs as i32), A::I(topk as i32), A::I(gmax as i32), A::P(b[0]), A::P(b[1]), A::P(b[2]), A::P(st[0]), A::P(st[1]), A::P(s.wg), A::P(s.wu), A::P(s.wd), A::P(s.g_x), A::P(s.g_c), A::P(s.g_p), A::P(s.ngd)],
+            &[A::P(s.sel), A::I(p as i32), A::I(ne as i32), A::I(gs as i32), A::I(topk as i32), A::I(gmax as i32), A::P(b[0]), A::P(b[1]), A::P(b[2]), A::P(st[0]), A::P(st[1]), A::P(s.wg), A::P(s.wu), A::P(s.wd), A::P(s.g_x), A::P(s.g_c), A::P(s.g_p), A::P(s.ngd), A::P(s.rk)],
         )?;
         d.par_end();
         let (gt, dt) = (lw.eh.gate.t, lw.down_t);

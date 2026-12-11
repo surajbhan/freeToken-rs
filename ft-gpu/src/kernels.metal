@@ -1371,6 +1371,179 @@ kernel void attn_fa256(constant FaArgs& a [[buffer(0)]], TG_ARGS) {
     a.O[((ulong)e * a.nh + h) * 256 + i] = o;
 }
 
+// ---- simdgroup-matrix flash attention (head_dim 256). One threadgroup per
+// (tile, kv head), 16 simdgroups: pair (rg, rg+8) owns query rows
+// r = rg*8 .. rg*8+7, row r = z*G + g (token z of the tile, query head
+// kvh*G + g); within a pair simdgroup dh = sg/8 holds dims dh*128 .. +128 of
+// Q and of the output, so neither spills registers. Per block of FA_KB keys
+// (f16 in threadgroup memory; TQ codes dequantized on load) each half
+// computes its partial Q K^T, the pair sums them through threadgroup
+// memory, both run the same online softmax on their own accumulator
+// elements (lane l holds row (l/4 & 4) + (l/2)%4, columns
+// (l/4 & 2)*2 + (l%2)*2 + {0, 1}) and accumulate P V for their dims.
+// Grid (n_tiles, nkv), 512 threads.
+#define FA_KB 16
+// a lane's two elements of an 8x8 simdgroup matrix (MLX's frag access)
+#define FRAG(T, mat) (reinterpret_cast<thread vec<T, 2>&>((mat).thread_elements()))
+kernel void attn_fa_mma(constant FaArgs& a [[buffer(0)]], TG_ARGS) {
+    threadgroup half KV[2 * FA_KB * 256];
+    threadgroup float Sx[16][2][64];
+    threadgroup half* Ks = KV;
+    threadgroup half* Vs = KV + FA_KB * 256;
+    const int tile = int(bid.x), kvh = int(bid.y);
+    const int tok0 = a.tiles[2 * tile], cnt = a.tiles[2 * tile + 1];
+    const int G = a.nh / a.nkv;
+    const bool tq = a.Ksc != nullptr;
+    const bool sparse = a.L != nullptr;
+    const int s = a.slot[tok0];
+    const int rg = int(sg) & 7, dh = int(sg) >> 3, dbase = dh * 128;
+    const int qid = int(lane) >> 2;
+    const int fm = (qid & 4) + ((int(lane) >> 1) & 3);
+    const int fn = (qid & 2) * 2 + (int(lane) & 1) * 2;
+    const int r = rg * 8 + fm;
+    const int z = r / G, hq = kvh * G + r % G;
+    const bool live = z < cnt;
+    const int e = tok0 + min(z, cnt - 1);
+    const int p = live ? a.pos[e] : -1;
+    const bool active = rg * 8 < cnt * G;  // any live row in this pair
+    // Q * scale -> f16 registers (own 128 dims), staged through KV 64 dims at a time
+    simdgroup_half8x8 qm[16];
+    {
+        threadgroup half* qst = KV + sg * 8 * 64;
+        const int rr = int(lane) >> 2, d0 = (int(lane) & 3) * 16;
+        const int r2 = rg * 8 + rr, z2 = r2 / G, h2 = kvh * G + r2 % G;
+        device const float* q = a.Q + ((ulong)(tok0 + min(z2, cnt - 1)) * a.nh + h2) * 256 + dbase + d0;
+        for (int qq = 0; qq < 2; qq++) {
+            for (int d = 0; d < 16; d++) qst[rr * 64 + d0 + d] = half(z2 < cnt ? q[qq * 64 + d] * a.scale : 0.f);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = 0; j < 8; j++) simdgroup_load(qm[qq * 8 + j], qst + j * 8, 64);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    SYNC;
+    simdgroup_float8x8 om[16];
+    for (int j = 0; j < 16; j++) om[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+    float m = -INFINITY, l = 0.f;
+    const int pmax = a.pos[tok0 + cnt - 1];
+    const int nkeys = sparse ? a.C[tile] * 4 : pmax + 1;
+    device const int* lst = sparse ? a.L + (ulong)tile * a.lmax : nullptr;
+    device const uint* bm = sparse ? a.BM + (ulong)e * a.W : nullptr;
+    for (int j0 = 0; j0 < nkeys; j0 += FA_KB) {
+        {
+            // 512 threads: key tid/32, 8 dims each
+            const int kk = int(tid) >> 5, d0 = (int(tid) & 31) * 8;
+            const int j = j0 + kk;
+            const int kpos = j < nkeys ? (sparse ? 4 * lst[j >> 2] + (j & 3) : j) : -1;
+            threadgroup half* kd = Ks + kk * 256 + d0;
+            threadgroup half* vd = Vs + kk * 256 + d0;
+            if (kpos >= 0 && kpos <= pmax) {
+                const ulong rec = ((ulong)s * a.max_seq + kpos) * a.nkv + kvh;
+                if (tq) {
+                    const uint kc = *(device const uint*)(a.Kc + rec * 128 + d0 / 2);
+                    const uint vc = *(device const uint*)(a.Vc + rec * 128 + d0 / 2);
+                    const float ksc = float(a.Ksc[rec]), vsc = float(a.Vsc[rec]);
+                    for (int u = 0; u < 4; u++) {
+                        const uint kb = (kc >> (8 * u)) & 255u, vb = (vc >> (8 * u)) & 255u;
+                        kd[2 * u] = half(TQ_L4[kb & 15] * ksc);
+                        kd[2 * u + 1] = half(TQ_L4[kb >> 4] * ksc);
+                        vd[2 * u] = half(TQ_L4[vb & 15] * vsc);
+                        vd[2 * u + 1] = half(TQ_L4[vb >> 4] * vsc);
+                    }
+                } else {
+                    device const half4* kh = (device const half4*)((device const half*)a.Kc + rec * 256 + d0);
+                    device const half4* vh = (device const half4*)((device const half*)a.Vc + rec * 256 + d0);
+                    for (int u = 0; u < 2; u++) {
+                        *(threadgroup half4*)(kd + 4 * u) = kh[u];
+                        *(threadgroup half4*)(vd + 4 * u) = vh[u];
+                    }
+                }
+            } else {
+                for (int u = 0; u < 2; u++) {
+                    *(threadgroup half4*)(kd + 4 * u) = half4(0.h);
+                    *(threadgroup half4*)(vd + 4 * u) = half4(0.h);
+                }
+            }
+        }
+        SYNC;
+        simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+        simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+        if (active) {
+            for (int dj = 0; dj < 16; dj++) {
+                simdgroup_half8x8 k0, k1;
+                simdgroup_load(k0, Ks + dbase + dj * 8, 256, ulong2(0, 0), true);
+                simdgroup_load(k1, Ks + 8 * 256 + dbase + dj * 8, 256, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s0, qm[dj], k0, s0);
+                simdgroup_multiply_accumulate(s1, qm[dj], k1, s1);
+            }
+            simdgroup_store(s0, &Sx[sg][0][0], 8);
+            simdgroup_store(s1, &Sx[sg][1][0], 8);
+        }
+        SYNC;
+        if (active) {
+            // full scores = own partial + the partner's
+            const int pr = int(sg) ^ 8;
+            simdgroup_float8x8 t0, t1;
+            simdgroup_load(t0, &Sx[pr][0][0], 8);
+            simdgroup_load(t1, &Sx[pr][1][0], 8);
+            const float2 e0 = FRAG(float, s0) + FRAG(float, t0), e1 = FRAG(float, s1) + FRAG(float, t1);
+            float v[4] = {e0.x, e0.y, e1.x, e1.y};
+            const int cols[4] = {fn, fn + 1, 8 + fn, 9 + fn};
+            float mx = -INFINITY;
+            for (int c = 0; c < 4; c++) {
+                const int j = j0 + cols[c];
+                bool ok = live && j < nkeys;
+                if (ok) {
+                    const int kpos = sparse ? 4 * lst[j >> 2] + (j & 3) : j;
+                    ok = kpos <= p;
+                    if (ok && sparse) {
+                        const int grp = kpos >> 2;
+                        ok = ((bm[grp >> 5] >> (grp & 31)) & 1u) != 0u;
+                    }
+                }
+                if (!ok) v[c] = -INFINITY;
+                mx = max(mx, v[c]);
+            }
+            mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
+            mx = max(mx, simd_shuffle_xor(mx, ushort(8)));
+            const float mn = max(m, mx);
+            const float corr = mn == -INFINITY ? 1.f : exp(m - mn);
+            float ps = 0.f;
+            for (int c = 0; c < 4; c++) {
+                v[c] = v[c] == -INFINITY ? 0.f : exp(v[c] - mn);
+                ps += v[c];
+            }
+            ps += simd_shuffle_xor(ps, ushort(1));
+            ps += simd_shuffle_xor(ps, ushort(8));
+            l = l * corr + ps;
+            m = mn;
+            simdgroup_half8x8 p0, p1;
+            FRAG(half, p0) = half2(half(v[0]), half(v[1]));
+            FRAG(half, p1) = half2(half(v[2]), half(v[3]));
+            for (int dj = 0; dj < 16; dj++) {
+                FRAG(float, om[dj]) *= corr;
+                simdgroup_half8x8 v0, v1;
+                simdgroup_load(v0, Vs + dbase + dj * 8, 256);
+                simdgroup_load(v1, Vs + 8 * 256 + dbase + dj * 8, 256);
+                simdgroup_multiply_accumulate(om[dj], p0, v0, om[dj]);
+                simdgroup_multiply_accumulate(om[dj], p1, v1, om[dj]);
+            }
+        }
+        SYNC;
+    }
+    if (live) {
+        const float inv = l > 0.f ? 1.f / l : 0.f;
+        device float* o = a.O + ((ulong)e * a.nh + hq) * 256 + dbase;
+        device const float* gq = a.Qf + (ulong)e * a.ldq + (ulong)hq * 512 + 256 + dbase;
+        for (int dj = 0; dj < 16; dj++) {
+            const float2 ov = FRAG(float, om[dj]) * inv;
+            for (int i = 0; i < 2; i++) {
+                const int d = dj * 8 + fn + i;
+                o[d] = tq ? ov[i] : ov[i] * sigm(gq[d]);
+            }
+        }
+    }
+}
+
 // ---- QSA sparse attention (indexer over pools of 4 cells, top-k pools + tail)
 
 // Per entry: QI[e][h] = rope(rmsnorm(QIraw[e][h]) * qn) for the 4 indexer
@@ -1783,11 +1956,12 @@ struct MoeGroupArgs {
     device int* cr;
     device int* pr;
     device int* ng;
+    device int* rk;  // scratch: rank of each pair within its expert
 };
 kernel void moe_group(constant MoeGroupArgs& a [[buffer(0)]], TG_ARGS) {
     threadgroup atomic_int cnt[1024];
     threadgroup int goff[1024];
-    threadgroup ushort rk[8192];
+    device int* rk = a.rk;
     for (int e = int(tid); e < a.ne; e += int(bdim)) atomic_store_explicit(&cnt[e], 0, memory_order_relaxed);
     for (int i = int(tid); i < a.gmax * a.S; i += int(bdim)) {
         a.xr[i] = -1;
@@ -1795,8 +1969,8 @@ kernel void moe_group(constant MoeGroupArgs& a [[buffer(0)]], TG_ARGS) {
         a.pr[i] = -1;
     }
     SYNC_ALL;
-    for (int p = int(tid); p < a.P; p += int(bdim)) rk[p] = ushort(atomic_fetch_add_explicit(&cnt[a.sel[p]], 1, memory_order_relaxed));
-    SYNC;
+    for (int p = int(tid); p < a.P; p += int(bdim)) rk[p] = atomic_fetch_add_explicit(&cnt[a.sel[p]], 1, memory_order_relaxed);
+    SYNC_ALL;
     {
         // group offsets: exclusive prefix sum of ceil(count / S) over experts
         // (ne <= bdim = 1024: one expert per thread)

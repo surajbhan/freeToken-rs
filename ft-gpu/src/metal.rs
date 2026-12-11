@@ -565,9 +565,16 @@ impl Dev {
 
     /// Launch shape of `attn_fa256` here: one 256-thread threadgroup per
     /// (tile, query head, token of the tile).
-    pub fn fa_launch(&self, n_tiles: usize, nh: usize, nkv: usize) -> ((u32, u32, u32), u32, u32) {
-        let tpb = (64 / (nh / nkv).max(1)).max(1);
-        ((n_tiles as u32, nh as u32, tpb as u32), 256, 0)
+    /// Flash attention kernel and launch shape: the simdgroup-matrix kernel
+    /// (one threadgroup per tile x kv head) when tiles hold several tokens;
+    /// for pure decode (one token per tile) or FT_FA_OLD=1 the per-head
+    /// kernel, whose simdgroups split the keys (more parallel per token).
+    pub fn fa_launch(&self, n_tiles: usize, nh: usize, nkv: usize, longest_run: usize) -> (&'static str, (u32, u32, u32), u32, u32) {
+        if longest_run <= 1 || std::env::var("FT_FA_OLD").map_or(false, |v| v == "1") {
+            let tpb = (64 / (nh / nkv).max(1)).max(1);
+            return ("attn_fa256", (n_tiles as u32, nh as u32, tpb as u32), 256, 0);
+        }
+        ("attn_fa_mma", (n_tiles as u32, nkv as u32, 1), 512, 0)
     }
 }
 

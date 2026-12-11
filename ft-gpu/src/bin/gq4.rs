@@ -202,6 +202,9 @@ fn main() -> anyhow::Result<()> {
             };
             let (tc, _) = prefill(&mut m, &all[..n], "cold")?;
             println!("cold TTFT ({n} tokens): {tc:.2}s  ({:.0} tok/s)", n as f64 / tc);
+            if std::env::var("FT_KPROF").is_ok() {
+                eprintln!("cold prefill {}", m.report());
+            }
             let t = Instant::now();
             let snap = m.snapshot(0)?;
             println!("snapshot at {n}: {:.1} MB in {:.1} ms", snap.bytes() as f64 / 1e6, t.elapsed().as_secs_f64() * 1e3);

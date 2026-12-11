@@ -400,7 +400,7 @@ impl Dev {
 
     /// Launch shape of `attn_fa256` (grid, block, dynamic shared memory):
     /// one 128-thread block per (64-row query tile, KV head).
-    pub fn fa_launch(&self, n_tiles: usize, _nh: usize, nkv: usize) -> ((u32, u32, u32), u32, u32) {
-        ((n_tiles as u32, nkv as u32, 1), 128, FA256_SMEM as u32)
+    pub fn fa_launch(&self, n_tiles: usize, _nh: usize, nkv: usize, _longest_run: usize) -> (&'static str, (u32, u32, u32), u32, u32) {
+        ("attn_fa256", (n_tiles as u32, nkv as u32, 1), 128, FA256_SMEM as u32)
     }
 }
