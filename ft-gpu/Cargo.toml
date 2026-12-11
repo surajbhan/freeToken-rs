@@ -4,9 +4,16 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-cudarc.workspace = true
 anyhow.workspace = true
 rayon.workspace = true
 ft-cpu = { path = "../ft-cpu" }
 ft-gguf = { path = "../ft-gguf" }
 ft-llm = { path = "../ft-llm" }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+cudarc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = { version = "0.3", features = ["block2"] }

@@ -9,6 +9,66 @@ fn main() -> anyhow::Result<()> {
     let path = std::env::args().find_map(|a| a.strip_prefix("gguf=").map(str::to_string)).expect("gguf=");
     let g = Gguf::open(path)?;
     let mut dev = Dev::new(std::env::args().find_map(|a| a.strip_prefix("gpu=").map(|v| v.parse().unwrap())).unwrap_or(0))?;
+    // disp=1: cost of a minimal dependent dispatch
+    if std::env::args().any(|a| a == "disp=1") {
+        let a = dev.alloc(4096)?;
+        let b = dev.alloc(4096)?;
+        for &cnt in &[100usize, 1000, 4000] {
+            dev.sync()?;
+            let t = std::time::Instant::now();
+            for i in 0..cnt {
+                let (s, d) = if i % 2 == 0 { (a, b) } else { (b, a) };
+                dev.dtod(d, s, 1024)?;
+            }
+            dev.sync()?;
+            let dt = t.elapsed().as_secs_f64();
+            println!("{cnt} dependent tiny dispatches: {:.2} ms total, {:.1} us each", dt * 1e3, dt * 1e6 / cnt as f64);
+        }
+        return Ok(());
+    }
+    // moe=1: decode-shaped grouped expert matmuls (P distinct experts, one
+    // token each, 8-slot groups) on layer 0's routed experts
+    if std::env::args().any(|a| a == "moe=1") {
+        let pairs: usize = std::env::args().find_map(|a| a.strip_prefix("pairs=").map(|v| v.parse().unwrap())).unwrap_or(64);
+        let mut tot = 0f64;
+        for (nm, gs) in [("blk.0.ffn_gate_exps.weight", 8usize), ("blk.0.ffn_up_exps.weight", 8), ("blk.0.ffn_down_exps.weight", 8)] {
+            let t = g.tensor(nm)?;
+            let wt = WType::from_ggml(t.ggml_type)?;
+            let (k, rows, ne) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+            let all = rows * ne;
+            let w = unsafe { WMat::new(wt, k, all, &g.tensor_data(nm)?[..wt.row_bytes(k) * all]) };
+            let gw = dev.upload_w(&w)?;
+            let stride = (wt.row_bytes(k) * rows) as u64;
+            // expert e = (i * 37) % ne, one token per group
+            let ptrs: Vec<u64> = (0..pairs).map(|i| gw.p + ((i * 37) % ne) as u64 * stride).collect();
+            let wp = dev.alloc(pairs * 8)?;
+            dev.htod(wp, &ptrs)?;
+            let mut xr = vec![-1i32; pairs * gs];
+            for i in 0..pairs {
+                xr[i * gs] = i as i32;
+            }
+            let xrp = dev.alloc(pairs * gs * 4)?;
+            dev.htod(xrp, &xr)?;
+            let xp = dev.alloc(pairs * k * 4)?;
+            let yp = dev.alloc(pairs * rows * 4)?;
+            for _ in 0..200 {
+                dev.grp(wt, wp, xrp, xrp, xp, k, pairs, yp, rows, k, rows, pairs, 0)?;
+            }
+            dev.sync()?;
+            let reps = 200;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                dev.grp(wt, wp, xrp, xrp, xp, k, pairs, yp, rows, k, rows, pairs, 0)?;
+            }
+            dev.sync()?;
+            let dt = t0.elapsed().as_secs_f64() / reps as f64;
+            let gb = (stride as usize * pairs) as f64 / 1e9;
+            tot += dt;
+            println!("moe {nm} {wt:?} k={k} rows={rows} x{pairs}: {:.3} ms  {:.0} GB/s", dt * 1e3, gb / dt);
+        }
+        println!("moe layer total {:.3} ms  (x40 layers = {:.1} ms)", tot * 1e3, tot * 40e3);
+        return Ok(());
+    }
     let mut seen = std::collections::HashSet::new();
     let mut names: Vec<&String> = g.tensors.keys().collect();
     names.sort();
@@ -18,7 +78,7 @@ fn main() -> anyhow::Result<()> {
         if !matches!(wt, WType::Q4K | WType::Q6K | WType::BF16 | WType::F32) || t.dims.len() < 2 || t.dims[0] % 256 != 0 {
             continue;
         }
-        if !seen.insert(format!("{wt:?}")) {
+        if !seen.insert(format!("{wt:?}")) && !std::env::args().any(|a| a == format!("also={name}")) {
             continue;
         }
         let k = t.dims[0] as usize;
@@ -51,6 +111,27 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             println!("{wt:?} {name} k={k} rows={rows} n={n}: max|err| {maxe:.2e} (max|y| {maxv:.2e}) {}", if maxe <= (if matches!(wt, WType::Q4K | WType::Q6K) { 2e-2 } else if n >= ft_gpu::mmt_min() { 5e-3 } else { 1e-3 }) * maxv.max(1.0) { "OK" } else { "MISMATCH" });
+        }
+        // bench=1: weight-streaming rate over the whole tensor
+        if std::env::args().any(|a| a == "bench=1") {
+            let all = t.dims[1..].iter().product::<u64>() as usize;
+            let w = unsafe { WMat::new(wt, k, all, &g.tensor_data(name)?[..wt.row_bytes(k) * all]) };
+            let gw = dev.upload_w(&w)?;
+            for &n in &[1usize, 2, 8, 32, 128, 512] {
+                let xp = dev.alloc(n * k * 4)?;
+                let yp = dev.alloc(n * all * 4)?;
+                dev.mm(&gw, xp, k, yp, all, n, false)?;
+                dev.sync()?;
+                let reps = 10;
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    dev.mm(&gw, xp, k, yp, all, n, false)?;
+                }
+                dev.sync()?;
+                let dt = t0.elapsed().as_secs_f64() / reps as f64;
+                let gb = (wt.row_bytes(k) * all) as f64 / 1e9;
+                println!("  bench {wt:?} {:.0} MB n={n}: {:.3} ms  {:.0} GB/s  {:.2} TFLOP/s", gb * 1e3, dt * 1e3, gb / dt, 2.0 * (k * all * n) as f64 / dt / 1e12);
+            }
         }
     }
     Ok(())

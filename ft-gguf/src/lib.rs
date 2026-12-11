@@ -282,6 +282,11 @@ impl Gguf {
     }
 
     /// Byte range of a slice of the mapping (e.g. tensor data) within it.
+    /// The whole file mapping (page aligned).
+    pub fn bytes(&self) -> &[u8] {
+        &self.mmap[..]
+    }
+
     pub fn range_of(&self, data: &[u8]) -> std::ops::Range<usize> {
         let a = data.as_ptr() as usize - self.mmap.as_ptr() as usize;
         assert!(a + data.len() <= self.mmap.len(), "slice not in this mapping");
@@ -292,15 +297,16 @@ impl Gguf {
     /// cache (clean file pages only; the file is never written). For tensors
     /// that were copied to their own memory.
     pub fn release(&self, data: &[u8]) {
-        use std::os::fd::AsRawFd;
         let r = self.range_of(data);
-        let (a, b) = (r.start.div_ceil(4096) * 4096, r.end / 4096 * 4096);
+        // 16 KB covers both 4 KB (x86 Linux) and 16 KB (Apple silicon) pages
+        let (a, b) = (r.start.div_ceil(16384) * 16384, r.end / 16384 * 16384);
         if b <= a {
             return;
         }
         unsafe {
             let _ = self.mmap.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, a, b - a);
-            libc::posix_fadvise(self.file.as_raw_fd(), a as libc::off_t, (b - a) as libc::off_t, libc::POSIX_FADV_DONTNEED);
+            #[cfg(target_os = "linux")]
+            libc::posix_fadvise(std::os::fd::AsRawFd::as_raw_fd(&self.file), a as libc::off_t, (b - a) as libc::off_t, libc::POSIX_FADV_DONTNEED);
         }
     }
 

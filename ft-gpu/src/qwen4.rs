@@ -5,6 +5,9 @@
 //! otherwise, overlapped with the GPU's cached-expert work. The cache is
 //! refilled between steps from decayed routing frequencies.
 //!
+//! On unified memory (Metal) the GGUF mapping is device memory: all weights
+//! are used in place and every routed expert runs on the GPU.
+//!
 //! Numerics mirror ft_llm::qwen4 (the CPU reference) / llama.cpp qwen4exp.
 
 use crate::{Dev, A, GW};
@@ -154,10 +157,11 @@ struct Scratch {
     g_p: u64,
     cpu_y: u64,
     cpu_i: u64,
-    q8x: u64,
-    q8a: u64,
     pidx: u64,
     pw: u64,
+    /// GPU routing (unified memory): selected expert per pair, group count
+    sel: u64,
+    ngd: u64,
     // per-entry metadata
     slot: u64,
     pos: u64,
@@ -170,6 +174,9 @@ struct Scratch {
 }
 
 pub struct ExpertCache {
+    /// unified memory: per layer (gate, up, down) base address of the routed
+    /// expert tensors in the mapping and (gate/up, down) bytes per expert
+    direct: Vec<([u64; 3], [u64; 2])>,
     slot_bytes: usize,
     gate_off: usize,
     up_off: usize,
@@ -271,6 +278,18 @@ impl Qwen4Gpu {
     pub fn load(g: Arc<Gguf>, ordinal: usize, max_batch: usize, max_seq: usize, cap: usize, cache_gb: f64) -> Result<Self> {
         let cfg = Config::from_gguf(&g)?;
         let mut dev = Dev::new(ordinal)?;
+        let unified = dev.unified();
+        if unified {
+            // weights in place; the token-embedding and PLE tables are only
+            // gathered on the host (unless the lm_head is tied to the former)
+            let tied = !g.tensors.contains_key("output.weight");
+            let host_only = |n: &str| n == "per_layer_token_embd.weight" || (n == "token_embd.weight" && !tied);
+            let ranges: Vec<std::ops::Range<usize>> =
+                g.tensors.keys().filter(|n| !host_only(n)).map(|n| g.range_of(g.tensor_data(n).unwrap())).collect();
+            let t = std::time::Instant::now();
+            dev.map_host(g.bytes(), &ranges)?;
+            eprintln!("ft-gpu qwen4: {:.1} GB of weights mapped in place ({:.1}s)", dev.mapped as f64 / 1e9, t.elapsed().as_secs_f64());
+        }
         // Routed experts go to page-locked anonymous memory (so prefill can
         // DMA them at full PCIe speed; the CPU computes from the same copy)
         // and their file pages are released, so RAM use stays ~the same.
@@ -282,7 +301,7 @@ impl Qwen4Gpu {
             .ok()
             .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<usize>().ok()))
             .map_or(0, |kb| kb * 1024);
-        let want_pin = std::env::var("FT_STREAM_SLOTS").map_or(true, |v| v != "0");
+        let want_pin = !unified && std::env::var("FT_STREAM_SLOTS").map_or(true, |v| v != "0");
         let mut pinned: HashMap<String, &'static [u8]> = HashMap::new();
         if want_pin && mem_avail > exp_bytes + (6 << 30) {
             let t = std::time::Instant::now();
@@ -502,6 +521,9 @@ impl Qwen4Gpu {
         let big_w = qkvz_w.max(2 * cfg.n_head * cfg.head_dim).max(hcd);
         let f = 4usize;
         let pc = cap * topk;
+        // GPU routing groups leave gaps: up to pc + n_expert*32 activation rows
+        let pcr = if unified { pc + cfg.n_expert * 32 } else { pc };
+        let npg = if unified { pc + cfg.n_expert } else { pc };
         let mut a = |n: usize| dev.alloc(n * f);
         let sc = Scratch {
             cap,
@@ -531,24 +553,24 @@ impl Qwen4Gpu {
             shgu: a(cap * 2 * ffs)?,
             sha: a(cap * ffs)?,
             sh: a(cap * h)?,
-            gp: a(pc * ff)?,
-            up: a(pc * ff)?,
-            ap: a(pc * ff)?,
+            gp: a(pcr * ff)?,
+            up: a(pcr * ff)?,
+            ap: a(pcr * ff)?,
             yp: a(pc * h)?,
-            wg: a(pc * 2)?,
-            wu: a(pc * 2)?,
-            wd: a(pc * 2)?,
+            wg: a(npg * 2)?,
+            wu: a(npg * 2)?,
+            wd: a(npg * 2)?,
             xrow: a(pc)?,
             prow: a(pc)?,
-            g_x: a((8 * pc).max(32 * (cfg.n_expert + pc / 32 + 1)))?,
-            g_c: a((8 * pc).max(32 * (cfg.n_expert + pc / 32 + 1)))?,
-            g_p: a((8 * pc).max(32 * (cfg.n_expert + pc / 32 + 1)))?,
+            g_x: a((8 * pc).max(32 * (cfg.n_expert + pc / 32 + 1)).max(pcr))?,
+            g_c: a((8 * pc).max(32 * (cfg.n_expert + pc / 32 + 1)).max(pcr))?,
+            g_p: a((8 * pc).max(32 * (cfg.n_expert + pc / 32 + 1)).max(pcr))?,
             cpu_y: a(pc * h)?,
             cpu_i: a(pc)?,
-            q8x: a(cap * h / 32 * crate::Q8B / 4 + 64)?,
-            q8a: a(pc * ff / 32 * crate::Q8B / 4 + 64)?,
             pidx: a(pc)?,
             pw: a(pc)?,
+            sel: a(pc)?,
+            ngd: a(1)?,
             slot: a(cap)?,
             pos: a(cap)?,
             runs: a(3 * cap)?,
@@ -562,7 +584,18 @@ impl Qwen4Gpu {
         let gate_b = e0.gate.row_bytes() * ff;
         let down_b = layers.iter().map(|l| l.eh.down.row_bytes() * h).max().unwrap();
         let slot_bytes = (2 * gate_b + down_b + 255) / 256 * 256;
-        let n_slots = ((cache_gb * 1e9) as usize / slot_bytes).min(cfg.n_layer * cfg.n_expert);
+        let n_slots = if unified { 0 } else { ((cache_gb * 1e9) as usize / slot_bytes).min(cfg.n_layer * cfg.n_expert) };
+        let direct: Vec<([u64; 3], [u64; 2])> = if unified {
+            layers
+                .iter()
+                .map(|l| {
+                    let a = |w: &WMat| dev.addr_of(w.data()).context("expert tensor not mapped");
+                    Ok(([a(&l.eh.gate)?, a(&l.eh.up)?, a(&l.eh.down)?], [(l.eh.gate.row_bytes() * ff) as u64, (l.eh.down.row_bytes() * h) as u64]))
+                })
+                .collect::<Result<_>>()?
+        } else {
+            Vec::new()
+        };
         let base = dev.alloc(n_slots * slot_bytes)?;
         // page-lock the expert tensors (read-only mmap) for direct DMA, then
         // staging slots for prefill streaming
@@ -600,6 +633,7 @@ impl Qwen4Gpu {
             }
         }
         let cache = ExpertCache {
+            direct,
             slot_bytes,
             gate_off: 0,
             up_off: gate_b,
@@ -667,6 +701,10 @@ impl Qwen4Gpu {
             l += 1;
         }
         m.dev.sync()?;
+        if unified {
+            eprintln!("ft-gpu qwen4: unified memory, all {} routed experts resident; device allocations {:.2} GB", m.cfg.n_layer * m.cfg.n_expert, m.dev.allocated as f64 / 1e9);
+            return Ok(m);
+        }
         eprintln!(
             "ft-gpu qwen4: dense {:.2} GB, expert cache {} slots x {:.2} MB = {:.2} GB ({:.0}% of experts), total VRAM {:.2} GB",
             dense_bytes as f64 / 1e9,
@@ -969,6 +1007,15 @@ impl Qwen4Gpu {
             self.mark(4, &mut tg);
             let t_moe = std::time::Instant::now();
             d.mm(&lw.router, s.cur, h, s.logits_r, c.n_expert, n, false)?;
+            if !self.cache.direct.is_empty() {
+                // unified memory: route and run every expert on the GPU, in order
+                self.moe_gpu(li, n)?;
+                self.mark(7, &mut tg);
+                let d = &self.dev;
+                let s = &self.sc;
+                d.launch("hc_combine", (n as u32, 1, 1), 256, &[A::P(s.res), A::P(s.out), A::P(s.inj), A::I(h as i32), A::I(hc as i32)])?;
+                continue;
+            }
             let st_l = d.get(s.logits_r, n * c.n_expert * 4)?;
             let st_c = d.get(s.cur, n * h * 4)?;
             // shared expert (queued; runs while the host routes)
@@ -1052,8 +1099,9 @@ impl Qwen4Gpu {
         let fa_ok = 64 % (nh / nkv) == 0;
         // tensor-core flash attention; each query tile packs up to 64/G
         // consecutive tokens of one sequence x the G query heads of a KV head
+        let (fa_grid, fa_block, fa_smem) = d.fa_launch(n_tiles, nh, nkv);
         let fa = |l: u64, cnt: u64, bm: u64, w: usize, lmax: usize| -> Result<()> {
-            d.launch_smem("attn_fa256", (n_tiles as u32, nkv as u32, 1), 128, crate::FA256_SMEM as u32, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(n as i32), A::I(nh as i32), A::I(nkv as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o), A::P(s.tiles), A::P(l), A::I(lmax as i32), A::P(cnt), A::P(bm), A::I(w as i32), A::P(self.ksc[ai]), A::P(self.vsc[ai])])?;
+            d.launch_smem("attn_fa256", fa_grid, fa_block, fa_smem, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(n as i32), A::I(nh as i32), A::I(nkv as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o), A::P(s.tiles), A::P(l), A::I(lmax as i32), A::P(cnt), A::P(bm), A::I(w as i32), A::P(self.ksc[ai]), A::P(self.vsc[ai])])?;
             if self.kv_q4 {
                 d.launch("attn_unrot", (n as u32, nh as u32, 1), 256, &[A::P(s.o), A::P(s.big), A::I(ldq as i32), A::I(nh as i32), A::P(self.tq_signs)])?;
             }
@@ -1085,6 +1133,48 @@ impl Qwen4Gpu {
         anyhow::ensure!(!self.kv_q4, "quantized KV needs the flash path");
         d.launch("attn_fwd", (n as u32, nh as u32, 1), 256, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(nh as i32), A::I(nkv as i32), A::I(hd as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o)])?;
         d.mm(&w.o, s.o, nh * hd, s.out, c.hidden, n, false)
+    }
+
+    /// Unified memory: shared expert, routing (softmax top-k), grouping by
+    /// expert and the routed experts all on the GPU, reduced into `out`;
+    /// nothing returns to the host.
+    fn moe_gpu(&mut self, li: usize, n: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (h, ff, topk, ne, ffs) = (c.hidden, c.n_ff_exp, c.n_used, c.n_expert, c.n_ff_sh);
+        let d = &self.dev;
+        let s = &self.sc;
+        let lw = &self.layers[li];
+        d.mm(&lw.sh_inp, s.cur, h, s.shg, 1, n, false)?;
+        d.mm(&lw.sh_gate, s.cur, h, s.shgu, 2 * ffs, n, false)?;
+        d.mm(&lw.sh_up, s.cur, h, s.shgu + (ffs * 4) as u64, 2 * ffs, n, false)?;
+        d.launch("swiglu", (n as u32, 1, 1), 256, &[A::P(s.shgu), A::P(s.shgu + (ffs * 4) as u64), A::I((2 * ffs) as i32), A::P(s.sha), A::I(ffs as i32), A::I(ffs as i32)])?;
+        d.mm(&lw.sh_down, s.sha, ffs, s.sh, h, n, false)?;
+        anyhow::ensure!(ne <= 1024 && topk <= 64, "GPU routing supports up to 1024 experts, top-64");
+        d.launch("moe_route", (n as u32, 1, 1), 256, &[A::P(s.logits_r), A::I(ne as i32), A::I(topk as i32), A::P(s.sel), A::P(s.pw), A::P(s.pidx)])?;
+        let p = n * topk;
+        let tc = n >= crate::mmt_min();
+        let gs = if tc { 32 } else { 8 };
+        let gmax = p.div_ceil(gs) + ne.min(p);
+        let (b, st) = self.cache.direct[li];
+        d.launch(
+            "moe_group",
+            (1, 1, 1),
+            1024,
+            &[A::P(s.sel), A::I(p as i32), A::I(ne as i32), A::I(gs as i32), A::I(topk as i32), A::I(gmax as i32), A::P(b[0]), A::P(b[1]), A::P(b[2]), A::P(st[0]), A::P(st[1]), A::P(s.wg), A::P(s.wu), A::P(s.wd), A::P(s.g_x), A::P(s.g_c), A::P(s.g_p), A::P(s.ngd)],
+        )?;
+        let (gt, dt) = (lw.eh.gate.t, lw.down_t);
+        let rows = (gmax * gs) as u32;
+        if tc {
+            d.grp2(gt, s.wg, s.wu, s.g_x, s.g_c, s.cur, h, n, s.gp, s.up, ff, h, ff, gmax, s.ngd)?;
+            d.launch("swiglu", (rows, 1, 1), 256, &[A::P(s.gp), A::P(s.up), A::I(ff as i32), A::P(s.ap), A::I(ff as i32), A::I(ff as i32)])?;
+            d.grpt(dt, s.wd, s.g_c, s.g_p, s.ap, ff, s.yp, h, ff, h, gmax, s.ngd)?;
+        } else {
+            d.grp2(gt, s.wg, s.wu, s.g_x, s.g_c, s.cur, h, n, s.gp, s.up, ff, h, ff, gmax, s.ngd)?;
+            d.launch("swiglu", (rows, 1, 1), 256, &[A::P(s.gp), A::P(s.up), A::I(ff as i32), A::P(s.ap), A::I(ff as i32), A::I(ff as i32)])?;
+            d.grp(dt, s.wd, s.g_c, s.g_p, s.ap, ff, rows as usize, s.yp, h, ff, h, gmax, s.ngd)?;
+        }
+        self.cache.hits += p as u64;
+        d.launch("moe_reduce", (n as u32, 1, 1), 256, &[A::P(s.sh), A::P(s.shg), A::P(s.yp), A::P(s.pidx), A::P(s.pw), A::P(s.out), A::I(h as i32), A::I(topk as i32)])
     }
 
     /// Route, run cached experts on the GPU and the rest on the CPU, reduce
@@ -1131,7 +1221,7 @@ impl Qwen4Gpu {
                 let p = t * topk + k;
                 pidx[p] = p as i32;
                 pw[p] = w;
-                if self.cache.map[li][e] >= 0 {
+                if self.cache.map[li][e] >= 0 || !self.cache.direct.is_empty() {
                     by_e[e].push((t as i32, p as i32));
                     ngpu += 1;
                 } else {
@@ -1185,12 +1275,23 @@ impl Qwen4Gpu {
         // prefill: 32-token groups on tensor cores; decode: 8-token dp4a groups
         let gs = if tc { 32 } else { 8 };
         let sbase = self.cache.stream_base;
+        // (gate, up, down) weight addresses per expert group
+        let direct = self.cache.direct.get(li).copied();
         let lists = by_e
             .iter()
             .enumerate()
             .filter(|(_, v)| !v.is_empty())
-            .map(|(e, v)| (base + self.cache.map[li][e] as u64 * sb, v))
-            .chain(strm.iter().enumerate().map(|(i, (_, v))| (sbase + i as u64 * sb, v)));
+            .map(|(e, v)| match direct {
+                Some((b, st)) => ([b[0] + e as u64 * st[0], b[1] + e as u64 * st[0], b[2] + e as u64 * st[1]], v),
+                None => {
+                    let b = base + self.cache.map[li][e] as u64 * sb;
+                    ([b + go, b + uo, b + dof], v)
+                }
+            })
+            .chain(strm.iter().enumerate().map(|(i, (_, v))| {
+                let b = sbase + i as u64 * sb;
+                ([b + go, b + uo, b + dof], v)
+            }));
         let mut ng1 = 0; // groups of cached experts (the streamed ones follow)
         let n_cached = by_e.iter().filter(|v| !v.is_empty()).count();
         for (gi, (b, v)) in lists.enumerate() {
@@ -1198,9 +1299,9 @@ impl Qwen4Gpu {
                 ng1 = wg.len();
             }
             for chunk in v.chunks(gs) {
-                wg.push(b + go);
-                wu.push(b + uo);
-                wd.push(b + dof);
+                wg.push(b[0]);
+                wu.push(b[1]);
+                wd.push(b[2]);
                 for j in 0..gs {
                     if let Some(&(t, p)) = chunk.get(j) {
                         gx.push(t);
@@ -1233,8 +1334,8 @@ impl Qwen4Gpu {
             if tc {
                 let gt = self.layers[li].eh.gate.t;
                 if ng1 > 0 {
-                    d.grpt(gt, s.wg, s.g_x, s.g_c, s.cur, h, s.gp, ff, h, ff, ng1)?;
-                    d.grpt(gt, s.wu, s.g_x, s.g_c, s.cur, h, s.up, ff, h, ff, ng1)?;
+                    d.grpt(gt, s.wg, s.g_x, s.g_c, s.cur, h, s.gp, ff, h, ff, ng1, 0)?;
+                    d.grpt(gt, s.wu, s.g_x, s.g_c, s.cur, h, s.up, ff, h, ff, ng1, 0)?;
                 }
                 if ng > ng1 {
                     // DMA the streamed experts behind the cached work, then their groups
@@ -1247,21 +1348,18 @@ impl Qwen4Gpu {
                         d.htod(dst + dof, eh.down.rows_view(e * h, h).data())?;
                     }
                     let (o8, o4) = ((ng1 * 8) as u64, (ng1 * gs * 4) as u64);
-                    d.grpt(gt, s.wg + o8, s.g_x + o4, s.g_c + o4, s.cur, h, s.gp, ff, h, ff, ng - ng1)?;
-                    d.grpt(gt, s.wu + o8, s.g_x + o4, s.g_c + o4, s.cur, h, s.up, ff, h, ff, ng - ng1)?;
+                    d.grpt(gt, s.wg + o8, s.g_x + o4, s.g_c + o4, s.cur, h, s.gp, ff, h, ff, ng - ng1, 0)?;
+                    d.grpt(gt, s.wu + o8, s.g_x + o4, s.g_c + o4, s.cur, h, s.up, ff, h, ff, ng - ng1, 0)?;
                 }
                 d.launch("swiglu", (c as u32, 1, 1), 256, &[A::P(s.gp), A::P(s.up), A::I(ff as i32), A::P(s.ap), A::I(ff as i32), A::I(ff as i32)])?;
-                d.grpt(dt, s.wd, s.g_c, s.g_p, s.ap, ff, s.yp, h, ff, h, ng)?;
+                d.grpt(dt, s.wd, s.g_c, s.g_p, s.ap, ff, s.yp, h, ff, h, ng, 0)?;
             } else {
-                let grid = (ff.div_ceil(4) as u32, ng as u32, 1);
-                d.quant(s.cur, h, n, h, s.q8x)?;
-                d.launch("grpq_q4k", grid, 128, &[A::P(s.wg), A::P(s.g_x), A::P(s.g_c), A::P(s.q8x), A::P(s.gp), A::I(ff as i32), A::I(h as i32), A::I(ff as i32)])?;
-                d.launch("grpq_q4k", grid, 128, &[A::P(s.wu), A::P(s.g_x), A::P(s.g_c), A::P(s.q8x), A::P(s.up), A::I(ff as i32), A::I(h as i32), A::I(ff as i32)])?;
+                let gt = self.layers[li].eh.gate.t;
+                d.grp(gt, s.wg, s.g_x, s.g_c, s.cur, h, n, s.gp, ff, h, ff, ng, 0)?;
+                d.grp(gt, s.wu, s.g_x, s.g_c, s.cur, h, n, s.up, ff, h, ff, ng, 0)?;
                 d.launch("swiglu", (c as u32, 1, 1), 256, &[A::P(s.gp), A::P(s.up), A::I(ff as i32), A::P(s.ap), A::I(ff as i32), A::I(ff as i32)])?;
-                d.quant(s.ap, ff, c as usize, ff, s.q8a)?;
                 // down: activation row c -> output row p (the pair) of yp
-                let dn = if dt == WType::Q6K { "grpq_q6k" } else { "grpq_q4k" };
-                d.launch(dn, (h.div_ceil(4) as u32, ng as u32, 1), 128, &[A::P(s.wd), A::P(s.g_c), A::P(s.g_p), A::P(s.q8a), A::P(s.yp), A::I(h as i32), A::I(ff as i32), A::I(h as i32)])?;
+                d.grp(dt, s.wd, s.g_c, s.g_p, s.ap, ff, c as usize, s.yp, h, ff, h, ng, 0)?;
             }
         }
         self.mark(7, &mut tg);
@@ -1363,6 +1461,7 @@ impl Qwen4Gpu {
         self.cache.hits = 0;
         self.cache.misses = 0;
         self.cache.streamed = 0;
+        self.dev.kprof_report();
     }
 
     pub fn report(&self) -> String {
@@ -1384,6 +1483,6 @@ impl Qwen4Gpu {
             format!("\n  gprof: {}", N.iter().zip(g.iter()).map(|(n, v)| format!("{n} {:.0}ms", v * 1e3)).collect::<Vec<_>>().join(" | "))
         } else {
             String::new()
-        }
+        } + &self.dev.kprof_report()
     }
 }

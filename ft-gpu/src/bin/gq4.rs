@@ -239,6 +239,7 @@ fn main() -> anyhow::Result<()> {
                 last[0] = 0;
                 for warm in [true, false] {
                     let steps = if warm { 8 } else { gen.max(16) };
+                    m.reset_prof();
                     let t = Instant::now();
                     for _ in 0..steps {
                         let e: Vec<(usize, u32)> = (0..users).map(|u| (u, last[u])).collect();
@@ -250,6 +251,7 @@ fn main() -> anyhow::Result<()> {
                     if !warm {
                         let dt = t.elapsed().as_secs_f64() / steps as f64;
                         println!("decode {users} users at ~{n} ctx each: {:.1} ms/step -> {:.1} tok/s per user", dt * 1e3, 1.0 / dt);
+                        println!("{}", m.report());
                     }
                 }
                 return Ok(());
