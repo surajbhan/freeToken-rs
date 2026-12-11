@@ -866,6 +866,99 @@ impl Qwen4Gpu {
         self.dev.sync()
     }
 
+    /// Position-indexed per-slot regions holding positions `[0, len)`: the
+    /// KV cache cells and the pooled indexer keys, contiguous per slot.
+    fn prefix_regions(&self, s: usize, len: usize) -> Vec<(u64, usize)> {
+        let c = &self.cfg;
+        let cell = if self.kv_q4 { 128 } else { c.head_dim * 2 };
+        let (slot_cells, used) = (self.max_seq * c.n_kv, len * c.n_kv);
+        let mut r = Vec::new();
+        for i in 0..self.kc.len() {
+            r.push((self.kc[i] + (s * slot_cells * cell) as u64, used * cell));
+            r.push((self.vc[i] + (s * slot_cells * cell) as u64, used * cell));
+            if self.kv_q4 {
+                r.push((self.ksc[i] + (s * slot_cells * 2) as u64, used * 2));
+                r.push((self.vsc[i] + (s * slot_cells * 2) as u64, used * 2));
+            }
+        }
+        if let Some(q) = &self.qsa {
+            let pools = len.div_ceil(4).min(q.max_pool);
+            for &p in &q.pooled {
+                r.push((p + (s * q.max_pool * 256) as u64, pools * 256));
+            }
+        }
+        r
+    }
+
+    /// Tag of the slot-state layout: a blob exported by one engine imports
+    /// only into an engine with the same tag (same model, KV format).
+    fn layout_tag(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        for (_, b) in self.slot_regions(0) {
+            mix(b as u64);
+        }
+        for (_, b) in self.prefix_regions(0, 4) {
+            mix(b as u64);
+        }
+        mix(self.prev.first().map_or(0, |p| p.len() as u64));
+        h
+    }
+
+    /// Serialize slot `s`'s whole sequence state (recurrent states plus the
+    /// KV cells of its `pos[s]` tokens) for the prompt cache: restorable
+    /// into any slot of an engine with the same layout, also across
+    /// restarts and context sizes.
+    pub fn export_state(&self, s: usize) -> Result<Vec<u8>> {
+        let len = self.pos[s];
+        let regs: Vec<_> = self.slot_regions(s).into_iter().chain(self.prefix_regions(s, len)).collect();
+        let prev = &self.prev[s];
+        let body: usize = regs.iter().map(|r| r.1).sum();
+        let mut out = Vec::with_capacity(32 + prev.len() * 8 + body);
+        out.extend_from_slice(b"FTQ4");
+        out.extend_from_slice(&self.layout_tag().to_le_bytes());
+        out.extend_from_slice(&(len as u64).to_le_bytes());
+        out.extend_from_slice(&(prev.len() as u32).to_le_bytes());
+        for &p in prev {
+            out.extend_from_slice(&p.to_le_bytes());
+        }
+        let head = out.len();
+        out.resize(head + body, 0);
+        let mut off = head;
+        for &(p, b) in &regs {
+            self.dev.dtoh(p, &mut out[off..off + b])?;
+            off += b;
+        }
+        self.dev.sync()?;
+        Ok(out)
+    }
+
+    /// Load a blob from `export_state` into slot `s`; returns its length.
+    pub fn import_state(&mut self, s: usize, blob: &[u8]) -> Result<usize> {
+        anyhow::ensure!(blob.len() >= 24 && &blob[..4] == b"FTQ4", "not a qwen4 state blob");
+        let rd = |o: usize| u64::from_le_bytes(blob[o..o + 8].try_into().unwrap());
+        anyhow::ensure!(rd(4) == self.layout_tag(), "state blob from a different model or KV format");
+        let len = rd(12) as usize;
+        anyhow::ensure!(len < self.max_seq, "cached prefix ({len} tokens) exceeds the context window ({})", self.max_seq);
+        let np = u32::from_le_bytes(blob[20..24].try_into().unwrap()) as usize;
+        let mut off = 24 + np * 8;
+        anyhow::ensure!(blob.len() >= off, "truncated state blob");
+        let prev: Vec<i64> = (0..np).map(|i| rd(24 + i * 8) as i64).collect();
+        let regs: Vec<_> = self.slot_regions(s).into_iter().chain(self.prefix_regions(s, len)).collect();
+        anyhow::ensure!(blob.len() == off + regs.iter().map(|r| r.1).sum::<usize>(), "state blob size mismatch");
+        for &(p, b) in &regs {
+            self.dev.htod(p, &blob[off..off + b])?;
+            off += b;
+        }
+        self.dev.sync()?;
+        self.pos[s] = len;
+        self.prev[s] = prev;
+        Ok(len)
+    }
+
     fn ple_rows(&self, tok: u32, prev: &[i64]) -> Vec<usize> {
         let c = &self.cfg;
         let n_gram = c.ple_ngram;

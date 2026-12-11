@@ -141,6 +141,12 @@ impl BpeTokenizer {
         })
     }
 
+    /// Control / user-defined token (chat markers), matched verbatim by
+    /// `encode`: text after one never changes the tokens before it.
+    pub fn is_special(&self, id: u32) -> bool {
+        self.is_special.get(id as usize).copied().unwrap_or(false)
+    }
+
     pub fn token_id(&self, s: &str) -> Option<u32> {
         self.id_of.get(s).copied()
     }

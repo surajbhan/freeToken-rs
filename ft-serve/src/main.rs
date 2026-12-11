@@ -9,9 +9,22 @@
 //!   chunk=64 (prefill tokens per step; 512 with metal)  threads=<cores>  name=<served id>
 //!   think=0 (default for enable_thinking)  api_key=<bearer token>
 //!   max_tokens=2048 (default completion budget)
+//!   prompt_cache_dir=~/.cache/ft-serve/prompts (none: RAM only)
+//!   prompt_cache_ram_gb=4  prompt_cache_disk_gb=50
+//!
+//! Prompt cache (engines with exportable state, e.g. qwen4 on metal/cuda):
+//!   POST /v1/cache {"name": "<agent id>", "messages": [system...], "tools": [...]}
+//!     prefills the agent's fixed prefix (system prompt + tools, rendered
+//!     by the chat template) without generating, and stores the state in
+//!     RAM and on disk. Later chat requests whose prompt starts with it
+//!     prefill only the rest (usage.prompt_tokens_details.cached_tokens).
+//!     Re-posting a name replaces its entry. {"prompt": "<raw text>"}
+//!     caches a raw prefix instead.
+//!   GET /v1/cache lists entries; DELETE /v1/cache/<name> removes one.
 
 mod chat;
 mod engine;
+mod promptcache;
 #[cfg(feature = "cuda")]
 mod gpu;
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -59,6 +72,7 @@ struct App {
     think_default: bool,
     max_tokens_default: usize,
     api_key: Option<String>,
+    store: Arc<std::sync::Mutex<promptcache::PromptStore>>,
 }
 
 fn now() -> u64 {
@@ -100,7 +114,7 @@ impl App {
             .unwrap_or(self.max_tokens_default);
         self.metrics.requests.fetch_add(1, Relaxed);
         self.metrics.queued.fetch_add(1, Relaxed);
-        let job = Job { prompt, max_new, sampling: sampling(req), stop: stops(req), tx };
+        let job = Job { prompt, max_new, sampling: sampling(req), stop: stops(req), tx, store: None };
         let _ = self.jobs.lock().unwrap().send(job);
         rx
     }
@@ -120,12 +134,8 @@ async fn auth(State(app): State<Arc<App>>, headers: HeaderMap, req: Request, nex
     next.run(req).await
 }
 
-async fn chat_completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Response {
-    let Some(messages) = req.get("messages") else {
-        return err(StatusCode::BAD_REQUEST, "messages required");
-    };
-    let messages = chat::normalize_messages(messages);
-    let tools = req.get("tools").filter(|t| t.as_array().map_or(false, |a| !a.is_empty()));
+/// Thinking switch and reasoning effort of a chat request.
+fn think_effort(app: &App, req: &Value) -> (bool, Option<Value>) {
     let think_kw = req
         .get("chat_template_kwargs")
         .and_then(|k| k.get("enable_thinking"))
@@ -137,6 +147,95 @@ async fn chat_completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -
     // templates with an effort knob (Inkling): explicit effort wins, else
     // map the thinking switch onto it
     let effort = effort_req.or_else(|| if think { None } else { Some(json!("none")) });
+    (think, effort)
+}
+
+/// Tokens of a chat's fixed prefix: the messages (and tools) as the
+/// template renders them ahead of a following user turn, cut after the
+/// last chat-marker token, so every chat that continues these messages
+/// tokenizes to the same prefix whatever comes next.
+fn chat_prefix(app: &App, req: &Value) -> Result<Vec<u32>, String> {
+    const MARK: &str = "\u{E000}ft-prompt-cache\u{E000}";
+    let mut messages = chat::normalize_messages(req.get("messages").ok_or("messages or prompt required")?);
+    let arr = messages.as_array_mut().ok_or("messages must be an array")?;
+    arr.push(json!({"role": "user", "content": MARK}));
+    let tools = req.get("tools").filter(|t| t.as_array().map_or(false, |a| !a.is_empty()));
+    let (think, effort) = think_effort(app, req);
+    let text = app
+        .template
+        .render(&messages, tools, think, effort.as_ref(), app.codec.as_ref())
+        .map_err(|e| format!("chat template: {e:#}"))?;
+    let cut = text.find(MARK).ok_or("chat template dropped the user turn")?;
+    let mut toks = app.codec.encode(&text[..cut]);
+    while toks.last().is_some_and(|&t| !app.codec.is_special(t)) {
+        toks.pop();
+    }
+    if toks.is_empty() {
+        return Err("no cacheable prefix (template has no chat markers)".into());
+    }
+    if !app.codec.encode(&text).starts_with(&toks) {
+        return Err("chat template prefix does not tokenize stably".into());
+    }
+    Ok(toks)
+}
+
+async fn cache_create(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Response {
+    let toks = match req.get("prompt").and_then(Value::as_str) {
+        Some(p) => app.codec.encode(p),
+        None => match chat_prefix(&app, &req) {
+            Ok(t) => t,
+            Err(e) => return err(StatusCode::BAD_REQUEST, e),
+        },
+    };
+    let name = req
+        .get("name")
+        .or_else(|| req.get("agent_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{:016x}", promptcache::fnv(&toks)));
+    let n = toks.len();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.metrics.queued.fetch_add(1, Relaxed);
+    let job = Job { prompt: toks, max_new: 0, sampling: SamplingParams::default(), stop: vec![], tx, store: Some(name.clone()) };
+    let _ = app.jobs.lock().unwrap().send(job);
+    let t0 = std::time::Instant::now();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            Event::Text(_) => {}
+            Event::Done { reason, cached_tokens, .. } => {
+                return Json(json!({
+                    "object": "prompt_cache", "name": name, "tokens": n,
+                    "already_cached": reason == "cached" && cached_tokens == n && t0.elapsed().as_millis() < 50,
+                    "reused_tokens": cached_tokens,
+                    "seconds": t0.elapsed().as_secs_f64(),
+                }))
+                .into_response();
+            }
+            Event::Error(e) => return err(StatusCode::BAD_REQUEST, e),
+        }
+    }
+    err(StatusCode::INTERNAL_SERVER_ERROR, "engine stopped")
+}
+
+async fn cache_list(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(app.store.lock().unwrap().list())
+}
+
+async fn cache_delete(State(app): State<Arc<App>>, axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    let n = app.store.lock().unwrap().remove(&name);
+    if n == 0 {
+        return err(StatusCode::NOT_FOUND, format!("no prompt cache entry {name:?}"));
+    }
+    Json(json!({"deleted": n, "name": name})).into_response()
+}
+
+async fn chat_completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Response {
+    let Some(messages) = req.get("messages") else {
+        return err(StatusCode::BAD_REQUEST, "messages required");
+    };
+    let messages = chat::normalize_messages(messages);
+    let tools = req.get("tools").filter(|t| t.as_array().map_or(false, |a| !a.is_empty()));
+    let (think, effort) = think_effort(&app, &req);
     let prompt_text = match app.template.render(&messages, tools, think, effort.as_ref(), app.codec.as_ref()) {
         Ok(t) => t,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("chat template: {e:#}")),
@@ -165,14 +264,15 @@ async fn chat_completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -
 
     let mut parser = parser;
     let mut pieces = vec![];
-    let (mut reason, mut pt, mut ct) = ("stop", 0, 0);
+    let (mut reason, mut pt, mut ct, mut cached) = ("stop", 0, 0, 0);
     while let Some(ev) = rx.recv().await {
         match ev {
             Event::Text(t) => parser.push(&t, &mut pieces),
-            Event::Done { reason: r, prompt_tokens, completion_tokens } => {
+            Event::Done { reason: r, prompt_tokens, completion_tokens, cached_tokens } => {
                 reason = r;
                 pt = prompt_tokens;
                 ct = completion_tokens;
+                cached = cached_tokens;
                 break;
             }
             Event::Error(e) => return err(StatusCode::BAD_REQUEST, e),
@@ -208,7 +308,8 @@ async fn chat_completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -
     Json(json!({
         "id": id, "object": "chat.completion", "created": now(), "model": model,
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-        "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+        "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct,
+                  "prompt_tokens_details": {"cached_tokens": cached}}
     }))
     .into_response()
 }
@@ -257,12 +358,12 @@ fn chat_stream(
                     continue;
                 }
                 let mut pieces = vec![];
-                let mut end: Option<(&'static str, usize, usize)> = None;
+                let mut end: Option<(&'static str, usize, usize, usize)> = None;
                 match st.rx.recv().await {
                     Some(Event::Text(t)) => st.parser.push(&t, &mut pieces),
-                    Some(Event::Done { reason, prompt_tokens, completion_tokens }) => {
+                    Some(Event::Done { reason, prompt_tokens, completion_tokens, cached_tokens }) => {
                         st.parser.finish(&mut pieces);
-                        end = Some((reason, prompt_tokens, completion_tokens));
+                        end = Some((reason, prompt_tokens, completion_tokens, cached_tokens));
                     }
                     Some(Event::Error(e)) => {
                         st.queue.push_back(SseEvent::default().data(json!({"error": {"message": e}}).to_string()));
@@ -285,13 +386,14 @@ fn chat_stream(
                     };
                     st.queue.push_back(chunk(&id, &model, d, None));
                 }
-                if let Some((reason, pt, ct)) = end {
+                if let Some((reason, pt, ct, cached)) = end {
                     let finish = if st.n_tools > 0 { "tool_calls" } else { reason };
                     st.queue.push_back(chunk(&id, &model, json!({}), Some(finish)));
                     if include_usage {
                         st.queue.push_back(SseEvent::default().data(
                             json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": model,
-                                   "choices": [], "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}})
+                                   "choices": [], "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct,
+                                   "prompt_tokens_details": {"cached_tokens": cached}}})
                             .to_string(),
                         ));
                     }
@@ -351,7 +453,7 @@ async fn completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Res
     while let Some(ev) = rx.recv().await {
         match ev {
             Event::Text(t) => text.push_str(&t),
-            Event::Done { reason: r, prompt_tokens, completion_tokens } => {
+            Event::Done { reason: r, prompt_tokens, completion_tokens, .. } => {
                 (reason, pt, ct) = (r, prompt_tokens, completion_tokens);
                 break;
             }
@@ -428,12 +530,32 @@ fn main() -> anyhow::Result<()> {
     eprintln!("ft-serve: engine {}", engine.describe());
 
     let metrics = Arc::new(Metrics::default());
+    // persistent prompt cache; entries are tagged with the model file
+    let cache_dir = match opt("prompt_cache_dir").as_deref() {
+        Some("none") | Some("0") => None,
+        Some(d) => Some(std::path::PathBuf::from(d)),
+        None => std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache/ft-serve/prompts")),
+    };
+    let model_tag = {
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let fname = std::path::Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let mut v: Vec<u32> = fname.bytes().map(u32::from).collect();
+        v.extend([len as u32, (len >> 32) as u32]);
+        promptcache::fnv(&v)
+    };
+    let gb = |k: &str, d: f64| (opt_or(k, d) * 1e9) as usize;
+    let store = Arc::new(std::sync::Mutex::new(promptcache::PromptStore::open(
+        cache_dir,
+        model_tag,
+        gb("prompt_cache_ram_gb", 4.0),
+        gb("prompt_cache_disk_gb", 50.0),
+    )));
     let (jtx, jrx) = mpsc::channel::<Job>();
     {
-        let (codec, metrics) = (codec.clone(), metrics.clone());
+        let (codec, metrics, store) = (codec.clone(), metrics.clone(), store.clone());
         std::thread::Builder::new()
             .name("ft-engine".into())
-            .spawn(move || scheduler::run(engine, codec, jrx, metrics))?;
+            .spawn(move || scheduler::run(engine, codec, jrx, metrics, store))?;
     }
     let app = Arc::new(App {
         jobs: std::sync::Mutex::new(jtx),
@@ -445,6 +567,7 @@ fn main() -> anyhow::Result<()> {
         think_default: opt("think").map_or(false, |v| v == "1" || v == "true"),
         max_tokens_default: opt_or("max_tokens", 2048),
         api_key: opt("api_key"),
+        store,
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
@@ -453,6 +576,8 @@ fn main() -> anyhow::Result<()> {
             .route("/v1/chat/completions", post(chat_completions))
             .route("/v1/completions", post(completions))
             .route("/v1/models", get(models))
+            .route("/v1/cache", post(cache_create).get(cache_list))
+            .route("/v1/cache/{name}", axum::routing::delete(cache_delete))
             .route_layer(middleware::from_fn_with_state(app.clone(), auth));
         let router = Router::new()
             .merge(api)

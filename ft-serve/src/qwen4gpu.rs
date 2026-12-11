@@ -61,6 +61,12 @@ impl Engine for GpuQwen4 {
             }
         }
     }
+    fn export_state(&mut self, slot: usize) -> Option<Vec<u8>> {
+        self.m.export_state(slot).map_err(|e| eprintln!("ft-serve: export_state({slot}) failed: {e}")).ok()
+    }
+    fn import_state(&mut self, slot: usize, blob: &[u8]) -> Option<usize> {
+        self.m.import_state(slot, blob).map_err(|e| eprintln!("ft-serve: import_state({slot}) failed: {e}")).ok()
+    }
     fn describe(&self) -> String {
         let backend = if cfg!(target_os = "macos") { "metal/qwen4exp" } else { "cuda+cpu/qwen4exp hybrid" };
         format!("{backend} batch={} chunk={} {}", self.m.max_batch, self.chunk, self.m.report())

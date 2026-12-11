@@ -7,13 +7,14 @@ use crate::chat::Codec;
 use crate::engine::{Engine, Sampler, SamplingParams, SeqWork};
 use ft_llm::bpe::StreamDecoder;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{mpsc, Arc};
+use crate::promptcache::PromptStore;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub enum Event {
     Text(String),
-    Done { reason: &'static str, prompt_tokens: usize, completion_tokens: usize },
+    Done { reason: &'static str, prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize },
     Error(String),
 }
 
@@ -23,6 +24,9 @@ pub struct Job {
     pub sampling: SamplingParams,
     pub stop: Vec<String>,
     pub tx: UnboundedSender<Event>,
+    /// prompt-cache warm-up: prefill the prompt without generating and
+    /// store the state under this name (Done reason "cached")
+    pub store: Option<String>,
 }
 
 #[derive(Default)]
@@ -36,6 +40,8 @@ pub struct Metrics {
     pub steps: AtomicU64,
     pub step_us: AtomicU64,
     pub errors: AtomicU64,
+    pub store_hits: AtomicU64,
+    pub store_tokens: AtomicU64,
 }
 
 impl Metrics {
@@ -50,7 +56,9 @@ impl Metrics {
              # TYPE ft_queued_requests gauge\nft_queued_requests{{model=\"{model}\"}} {}\n\
              # TYPE ft_engine_steps_total counter\nft_engine_steps_total{{model=\"{model}\"}} {}\n\
              # TYPE ft_engine_step_seconds_total counter\nft_engine_step_seconds_total{{model=\"{model}\"}} {:.6}\n\
-             # TYPE ft_errors_total counter\nft_errors_total{{model=\"{model}\"}} {}\n",
+             # TYPE ft_errors_total counter\nft_errors_total{{model=\"{model}\"}} {}\n\
+             # TYPE ft_prompt_store_hits_total counter\nft_prompt_store_hits_total{{model=\"{model}\"}} {}\n\
+             # TYPE ft_prompt_store_tokens_total counter\nft_prompt_store_tokens_total{{model=\"{model}\"}} {}\n",
             g(&self.requests),
             g(&self.prompt_tokens),
             g(&self.cached_tokens),
@@ -60,6 +68,8 @@ impl Metrics {
             g(&self.steps),
             g(&self.step_us) as f64 / 1e6,
             g(&self.errors),
+            g(&self.store_hits),
+            g(&self.store_tokens),
         )
     }
 }
@@ -78,6 +88,8 @@ struct Seq {
     stop: Vec<String>,
     holdback: usize,
     tx: UnboundedSender<Event>,
+    store: Option<String>,
+    cached: usize,
 }
 
 impl Seq {
@@ -123,7 +135,7 @@ impl SlotCache {
 
 const SNAPS_PER_SLOT: usize = 2;
 
-pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receiver<Job>, metrics: Arc<Metrics>) {
+pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receiver<Job>, metrics: Arc<Metrics>, store: Arc<Mutex<PromptStore>>) {
     let max_batch = engine.max_batch();
     let max_seq = engine.max_seq();
     let mut free: Vec<usize> = (0..max_batch).rev().collect();
@@ -148,6 +160,16 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
                 }
             };
             metrics.queued.fetch_sub(1, Relaxed);
+            if let Some(name) = &job.store {
+                // already stored: nothing to prefill
+                let mut st = store.lock().unwrap();
+                if let Some(i) = st.find(&job.prompt) {
+                    let _ = st.blob(i); // refresh its LRU position
+                    let _ = job.tx.send(Event::Done { reason: "cached", prompt_tokens: job.prompt.len(), completion_tokens: 0, cached_tokens: job.prompt.len() });
+                    eprintln!("ft-serve: prompt cache {name:?}: already stored ({} tokens)", job.prompt.len());
+                    continue;
+                }
+            }
             if job.prompt.is_empty() || job.prompt.len() + 1 >= max_seq {
                 let _ = job.tx.send(Event::Error(format!(
                     "prompt length {} exceeds context window {}",
@@ -168,19 +190,49 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
             clock += 1;
             let c = &mut cache[slot];
             c.used = clock;
-            if resume > 0 && resume < c.hist.len() {
-                // rewind to the newest checkpoint within the shared prefix
-                let i = c.snaps.iter().enumerate().filter(|(_, s)| s.0 == resume).map(|(i, _)| i).next();
-                if !i.is_some_and(|i| engine.restore(slot, c.snaps[i].1.as_ref())) {
-                    resume = 0;
+            // the persistent prompt store, when it holds a longer prefix
+            let mut imported = false;
+            if prefix_cache {
+                let mut st = store.lock().unwrap();
+                if let Some((i, len)) = st.best(&job.prompt).filter(|&(_, l)| l > resume) {
+                    let t0 = Instant::now();
+                    match st.blob(i).map(|b| engine.import_state(slot, &b)) {
+                        Ok(Some(n)) if n == len => {
+                            c.clear();
+                            c.hist.extend_from_slice(st.tokens(i));
+                            if let Some(snap) = engine.snapshot(slot) {
+                                c.snaps.push((len, snap));
+                            }
+                            resume = len;
+                            imported = true;
+                            metrics.store_hits.fetch_add(1, Relaxed);
+                            metrics.store_tokens.fetch_add(len as u64, Relaxed);
+                            eprintln!("ft-serve: prompt cache hit: {len} tokens loaded in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                        Ok(_) => {
+                            engine.reset_slot(slot);
+                            c.clear();
+                            resume = 0;
+                        }
+                        Err(e) => eprintln!("ft-serve: prompt cache read failed: {e:#}"),
+                    }
                 }
             }
-            if resume == 0 {
-                engine.reset_slot(slot);
-                c.clear();
-            } else {
-                c.hist.truncate(resume);
-                c.snaps.retain(|s| s.0 <= resume);
+            if !imported {
+                if resume > 0 && resume < c.hist.len() {
+                    // rewind to the newest checkpoint within the shared prefix
+                    let i = c.snaps.iter().enumerate().filter(|(_, s)| s.0 == resume).map(|(i, _)| i).next();
+                    if !i.is_some_and(|i| engine.restore(slot, c.snaps[i].1.as_ref())) {
+                        resume = 0;
+                    }
+                }
+                if resume == 0 {
+                    engine.reset_slot(slot);
+                    c.clear();
+                } else {
+                    c.hist.truncate(resume);
+                    c.snaps.retain(|s| s.0 <= resume);
+                }
             }
             metrics.prompt_tokens.fetch_add(job.prompt.len() as u64, Relaxed);
             metrics.cached_tokens.fetch_add(resume as u64, Relaxed);
@@ -200,6 +252,8 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
                 stop: job.stop,
                 holdback,
                 tx: job.tx,
+                store: job.store,
+                cached: resume,
             });
         }
         metrics.active.store(seqs.len() as u64, Relaxed);
@@ -209,7 +263,7 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
         let mut owners = Vec::new();
         let mut work: Vec<SeqWork> = Vec::new();
         for (i, s) in seqs.iter_mut().enumerate() {
-            let Seq { slot, prompt, cursor, next, sampler, .. } = s;
+            let Seq { slot, prompt, cursor, next, sampler, store, .. } = s;
             if *cursor >= prompt.len() {
                 work.push(SeqWork { slot: *slot, tokens: std::slice::from_ref(next), sample: Some(sampler) });
                 owners.push((i, 0));
@@ -220,7 +274,7 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
                 work.push(SeqWork {
                     slot: *slot,
                     tokens: &prompt[*cursor..*cursor + n],
-                    sample: if done { Some(sampler) } else { None },
+                    sample: if done && store.is_none() { Some(sampler) } else { None },
                 });
                 owners.push((i, n));
             }
@@ -268,6 +322,32 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
                     c.snaps.push((c.hist.len(), snap));
                 }
             }
+            if s.cursor == s.prompt.len() && adv > 0 {
+                if let Some(name) = s.store.take() {
+                    // warm-up done: store the state, generate nothing
+                    let t0 = Instant::now();
+                    match engine.export_state(s.slot) {
+                        Some(blob) => {
+                            let mb = blob.len() as f64 / 1e6;
+                            match store.lock().unwrap().insert(name.clone(), s.prompt.clone(), blob) {
+                                Ok(()) => {
+                                    eprintln!("ft-serve: prompt cache {name:?}: stored {} tokens ({mb:.0} MB) in {:.0} ms", s.prompt.len(), t0.elapsed().as_secs_f64() * 1e3);
+                                    finished.push((i, "cached"));
+                                }
+                                Err(e) => {
+                                    let _ = s.tx.send(Event::Error(format!("prompt cache store failed: {e:#}")));
+                                    finished.push((i, "error"));
+                                }
+                            }
+                        }
+                        None => {
+                            let _ = s.tx.send(Event::Error("this engine does not support the prompt cache".into()));
+                            finished.push((i, "error"));
+                        }
+                    }
+                    continue;
+                }
+            }
             let Some(tok) = tok else { continue };
             if codec.is_stop(tok) {
                 finished.push((i, "stop"));
@@ -302,6 +382,7 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
                 reason,
                 prompt_tokens: s.prompt.len(),
                 completion_tokens: s.generated,
+                cached_tokens: s.cached,
             });
             free.push(s.slot);
         }

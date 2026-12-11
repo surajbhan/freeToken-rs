@@ -12,6 +12,10 @@ pub trait Codec: Send + Sync {
     fn is_stop(&self, id: u32) -> bool;
     fn bos_text(&self) -> String;
     fn eos_text(&self) -> String;
+    /// chat-marker token: the tokens before it never depend on later text
+    fn is_special(&self, _id: u32) -> bool {
+        false
+    }
 }
 
 impl Codec for ft_llm::bpe::BpeTokenizer {
@@ -29,6 +33,9 @@ impl Codec for ft_llm::bpe::BpeTokenizer {
     }
     fn eos_text(&self) -> String {
         self.vocab[self.eos as usize].clone()
+    }
+    fn is_special(&self, id: u32) -> bool {
+        ft_llm::bpe::BpeTokenizer::is_special(self, id)
     }
 }
 
