@@ -136,6 +136,23 @@ impl PromptStore {
             .max_by_key(|&(_, l)| l)
     }
 
+    /// The entry stored under `name`, when `prompt` still starts with it
+    /// (leaving >= 1 token to prefill). `Err(())`: there is one, but the
+    /// prompt has moved on from it (the agent was edited and not re-warmed).
+    pub fn named(&self, name: &str, prompt: &[u32]) -> Result<Option<(usize, usize)>, ()> {
+        match self.entries.iter().position(|e| e.name == name) {
+            None => Ok(None),
+            Some(i) => {
+                let e = &self.entries[i];
+                if e.tokens.len() < prompt.len() && prompt.starts_with(&e.tokens) {
+                    Ok(Some((i, e.tokens.len())))
+                } else {
+                    Err(())
+                }
+            }
+        }
+    }
+
     /// Exact entry for these tokens.
     pub fn find(&self, tokens: &[u32]) -> Option<usize> {
         let h = fnv(tokens);

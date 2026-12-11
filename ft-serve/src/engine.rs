@@ -46,6 +46,10 @@ pub trait Engine: Send {
     fn restore(&mut self, _slot: usize, _snap: &(dyn std::any::Any + Send)) -> bool {
         false
     }
+    /// whether `export_state` / `import_state` work (prompt cache API)
+    fn state_export(&self) -> bool {
+        false
+    }
     /// Prompt cache: serialize the slot's whole sequence state (portable to
     /// any slot and across restarts; None: not supported).
     fn export_state(&mut self, _slot: usize) -> Option<Vec<u8>> {

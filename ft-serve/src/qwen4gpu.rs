@@ -61,6 +61,9 @@ impl Engine for GpuQwen4 {
             }
         }
     }
+    fn state_export(&self) -> bool {
+        true
+    }
     fn export_state(&mut self, slot: usize) -> Option<Vec<u8>> {
         self.m.export_state(slot).map_err(|e| eprintln!("ft-serve: export_state({slot}) failed: {e}")).ok()
     }

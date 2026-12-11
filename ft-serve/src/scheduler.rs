@@ -27,6 +27,9 @@ pub struct Job {
     /// prompt-cache warm-up: prefill the prompt without generating and
     /// store the state under this name (Done reason "cached")
     pub store: Option<String>,
+    /// prompt-cache entry the client names for this request (an agent id,
+    /// OpenAI's `prompt_cache_key`): looked up first
+    pub cache_key: Option<String>,
 }
 
 #[derive(Default)]
@@ -42,6 +45,7 @@ pub struct Metrics {
     pub errors: AtomicU64,
     pub store_hits: AtomicU64,
     pub store_tokens: AtomicU64,
+    pub store_stale: AtomicU64,
 }
 
 impl Metrics {
@@ -58,7 +62,8 @@ impl Metrics {
              # TYPE ft_engine_step_seconds_total counter\nft_engine_step_seconds_total{{model=\"{model}\"}} {:.6}\n\
              # TYPE ft_errors_total counter\nft_errors_total{{model=\"{model}\"}} {}\n\
              # TYPE ft_prompt_store_hits_total counter\nft_prompt_store_hits_total{{model=\"{model}\"}} {}\n\
-             # TYPE ft_prompt_store_tokens_total counter\nft_prompt_store_tokens_total{{model=\"{model}\"}} {}\n",
+             # TYPE ft_prompt_store_tokens_total counter\nft_prompt_store_tokens_total{{model=\"{model}\"}} {}\n\
+             # TYPE ft_prompt_store_stale_total counter\nft_prompt_store_stale_total{{model=\"{model}\"}} {}\n",
             g(&self.requests),
             g(&self.prompt_tokens),
             g(&self.cached_tokens),
@@ -70,6 +75,7 @@ impl Metrics {
             g(&self.errors),
             g(&self.store_hits),
             g(&self.store_tokens),
+            g(&self.store_stale),
         )
     }
 }
@@ -194,7 +200,17 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
             let mut imported = false;
             if prefix_cache {
                 let mut st = store.lock().unwrap();
-                if let Some((i, len)) = st.best(&job.prompt).filter(|&(_, l)| l > resume) {
+                // the named entry first, else any stored prefix
+                let named = match job.cache_key.as_deref().map(|k| (k, st.named(k, &job.prompt))) {
+                    Some((_, Ok(hit))) => hit,
+                    Some((k, Err(()))) => {
+                        eprintln!("ft-serve: prompt cache {k:?}: stale (the prompt no longer starts with it)");
+                        metrics.store_stale.fetch_add(1, Relaxed);
+                        None
+                    }
+                    None => None,
+                };
+                if let Some((i, len)) = named.or_else(|| st.best(&job.prompt)).filter(|&(_, l)| l > resume) {
                     let t0 = Instant::now();
                     match st.blob(i).map(|b| engine.import_state(slot, &b)) {
                         Ok(Some(n)) if n == len => {

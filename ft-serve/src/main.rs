@@ -18,9 +18,14 @@
 //!     by the chat template) without generating, and stores the state in
 //!     RAM and on disk. Later chat requests whose prompt starts with it
 //!     prefill only the rest (usage.prompt_tokens_details.cached_tokens).
-//!     Re-posting a name replaces its entry. {"prompt": "<raw text>"}
+//!     Re-posting a name replaces its entry. "open_end": true marks the
+//!     last message's text as only the start of what turns send (static
+//!     system prompt; per-turn sections follow). {"prompt": "<raw text>"}
 //!     caches a raw prefix instead.
 //!   GET /v1/cache lists entries; DELETE /v1/cache/<name> removes one.
+//!   Chat requests may name their entry ("prompt_cache_key": "<agent id>"):
+//!   it is tried first (and reported stale if the prompt moved on), then
+//!   any stored prefix of the prompt.
 
 mod chat;
 mod engine;
@@ -73,6 +78,8 @@ struct App {
     max_tokens_default: usize,
     api_key: Option<String>,
     store: Arc<std::sync::Mutex<promptcache::PromptStore>>,
+    /// the engine supports the prompt cache API
+    prompt_cache: bool,
 }
 
 fn now() -> u64 {
@@ -114,7 +121,9 @@ impl App {
             .unwrap_or(self.max_tokens_default);
         self.metrics.requests.fetch_add(1, Relaxed);
         self.metrics.queued.fetch_add(1, Relaxed);
-        let job = Job { prompt, max_new, sampling: sampling(req), stop: stops(req), tx, store: None };
+        // OpenAI's name for it; kaman sends the agent id
+        let cache_key = req.get("prompt_cache_key").and_then(Value::as_str).map(str::to_string);
+        let job = Job { prompt, max_new, sampling: sampling(req), stop: stops(req), tx, store: None, cache_key };
         let _ = self.jobs.lock().unwrap().send(job);
         rx
     }
@@ -154,32 +163,59 @@ fn think_effort(app: &App, req: &Value) -> (bool, Option<Value>) {
 /// template renders them ahead of a following user turn, cut after the
 /// last chat-marker token, so every chat that continues these messages
 /// tokenizes to the same prefix whatever comes next.
+///
+/// `open_end`: the last message's text is only the start of what real
+/// requests send (e.g. a static system prompt followed by per-turn
+/// sections); the prefix then ends inside it, at the longest token prefix
+/// that stays the same whatever text follows.
 fn chat_prefix(app: &App, req: &Value) -> Result<Vec<u32>, String> {
     const MARK: &str = "\u{E000}ft-prompt-cache\u{E000}";
+    let open_end = req.get("open_end").and_then(Value::as_bool).unwrap_or(false);
     let mut messages = chat::normalize_messages(req.get("messages").ok_or("messages or prompt required")?);
     let arr = messages.as_array_mut().ok_or("messages must be an array")?;
-    arr.push(json!({"role": "user", "content": MARK}));
+    if open_end {
+        let last = arr.last_mut().ok_or("open_end needs a message")?;
+        let text = last.get("content").and_then(Value::as_str).ok_or("open_end: last message content must be a string")?;
+        last["content"] = json!(format!("{text}{MARK}"));
+    } else {
+        arr.push(json!({"role": "user", "content": MARK}));
+    }
     let tools = req.get("tools").filter(|t| t.as_array().map_or(false, |a| !a.is_empty()));
     let (think, effort) = think_effort(app, req);
     let text = app
         .template
         .render(&messages, tools, think, effort.as_ref(), app.codec.as_ref())
         .map_err(|e| format!("chat template: {e:#}"))?;
-    let cut = text.find(MARK).ok_or("chat template dropped the user turn")?;
-    let mut toks = app.codec.encode(&text[..cut]);
-    while toks.last().is_some_and(|&t| !app.codec.is_special(t)) {
-        toks.pop();
+    let cut = text.find(MARK).ok_or("chat template dropped the marked message")?;
+    let head = &text[..cut];
+    let mut toks = app.codec.encode(head);
+    if open_end {
+        // keep what no continuation can re-tokenize: the common prefix of
+        // the head followed by typical continuations (a new section, more
+        // words, the end of the message)
+        for probe in ["\n\n[Skills]\n", "\n\nThe", "\n\n", "\n", " and", ".", "<|im_end|>\n<|im_start|>user\nhi"] {
+            let t = app.codec.encode(&format!("{head}{probe}"));
+            let lcp = toks.iter().zip(&t).take_while(|(a, b)| a == b).count();
+            toks.truncate(lcp);
+        }
+    } else {
+        while toks.last().is_some_and(|&t| !app.codec.is_special(t)) {
+            toks.pop();
+        }
+        if !app.codec.encode(&text).starts_with(&toks) {
+            return Err("chat template prefix does not tokenize stably".into());
+        }
     }
     if toks.is_empty() {
-        return Err("no cacheable prefix (template has no chat markers)".into());
-    }
-    if !app.codec.encode(&text).starts_with(&toks) {
-        return Err("chat template prefix does not tokenize stably".into());
+        return Err("no cacheable prefix".into());
     }
     Ok(toks)
 }
 
 async fn cache_create(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Response {
+    if !app.prompt_cache {
+        return err(StatusCode::NOT_IMPLEMENTED, "this engine does not support the prompt cache");
+    }
     let toks = match req.get("prompt").and_then(Value::as_str) {
         Some(p) => app.codec.encode(p),
         None => match chat_prefix(&app, &req) {
@@ -196,7 +232,7 @@ async fn cache_create(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Re
     let n = toks.len();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     app.metrics.queued.fetch_add(1, Relaxed);
-    let job = Job { prompt: toks, max_new: 0, sampling: SamplingParams::default(), stop: vec![], tx, store: Some(name.clone()) };
+    let job = Job { prompt: toks, max_new: 0, sampling: SamplingParams::default(), stop: vec![], tx, store: Some(name.clone()), cache_key: None };
     let _ = app.jobs.lock().unwrap().send(job);
     let t0 = std::time::Instant::now();
     while let Some(ev) = rx.recv().await {
@@ -469,7 +505,9 @@ async fn completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Res
 }
 
 async fn models(State(app): State<Arc<App>>) -> Json<Value> {
-    Json(json!({"object": "list", "data": [{"id": app.model, "object": "model", "created": now(), "owned_by": "freetoken-rs"}]}))
+    // clients detect the prompt cache API (POST /v1/cache) from here
+    Json(json!({"object": "list", "data": [{"id": app.model, "object": "model", "created": now(), "owned_by": "freetoken-rs",
+        "capabilities": {"prompt_cache": app.prompt_cache}}]}))
 }
 
 async fn health() -> &'static str {
@@ -530,6 +568,7 @@ fn main() -> anyhow::Result<()> {
     eprintln!("ft-serve: engine {}", engine.describe());
 
     let metrics = Arc::new(Metrics::default());
+    let prompt_cache = engine.state_export();
     // persistent prompt cache; entries are tagged with the model file
     let cache_dir = match opt("prompt_cache_dir").as_deref() {
         Some("none") | Some("0") => None,
@@ -568,6 +607,7 @@ fn main() -> anyhow::Result<()> {
         max_tokens_default: opt_or("max_tokens", 2048),
         api_key: opt("api_key"),
         store,
+        prompt_cache,
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
