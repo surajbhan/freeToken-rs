@@ -347,10 +347,20 @@ impl Dev {
     /// Decode-sized expert groups (8 slots each, see `grpt`): X has `xrows`
     /// rows; here the activations go through int8 (dp4a).
     #[allow(clippy::too_many_arguments)]
-    /// gate + up over the same groups (two launches here).
-    pub fn grp2(&self, t: WType, wptr: u64, wptr2: u64, xr: u64, yr: u64, x: u64, ldx: usize, xrows: usize, y: u64, y2: u64, ldy: usize, k: usize, rows: usize, groups: usize, ng: u64) -> Result<()> {
-        self.grp(t, wptr, xr, yr, x, ldx, xrows, y, ldy, k, rows, groups, ng)?;
-        self.grp(t, wptr2, xr, yr, x, ldx, xrows, y2, ldy, k, rows, groups, ng)
+    /// Grouped matmul, `slots` per group (8: grp, 32: grpt); wptr2 != 0 runs
+    /// a second matrix (y2) over the same groups.
+    pub fn grpn(&self, t: WType, slots: usize, wptr: u64, wptr2: u64, xr: u64, yr: u64, x: u64, ldx: usize, y: u64, y2: u64, ldy: usize, k: usize, rows: usize, groups: usize, ng: u64) -> Result<()> {
+        for (w, yy) in [(wptr, y), (wptr2, y2)] {
+            if w == 0 {
+                continue;
+            }
+            match slots {
+                8 => self.grp(t, w, xr, yr, x, ldx, groups * 8, yy, ldy, k, rows, groups, ng)?,
+                32 => self.grpt(t, w, xr, yr, x, ldx, yy, ldy, k, rows, groups, ng)?,
+                _ => anyhow::bail!("grpn: {slots} slots per group"),
+            }
+        }
+        Ok(())
     }
 
     pub fn grp(&self, t: WType, wptr: u64, xr: u64, yr: u64, x: u64, ldx: usize, xrows: usize, y: u64, ldy: usize, k: usize, rows: usize, groups: usize, ng: u64) -> Result<()> {
@@ -366,6 +376,10 @@ impl Dev {
     }
 
     /// Discrete GPU: weights are copied to VRAM, experts cached.
+    /// Independent-dispatch windows (one stream here: no-ops).
+    pub fn par_begin(&self) {}
+    pub fn par_end(&self) {}
+
     pub fn kprof_report(&self) -> String {
         String::new()
     }

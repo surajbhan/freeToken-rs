@@ -18,9 +18,11 @@ using namespace metal;
 #define TG_ARGS                                                                                \
     uint3 bid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],      \
         uint3 bdim3 [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],      \
-        uint sg [[simdgroup_index_in_threadgroup]]
+        uint sg [[simdgroup_index_in_threadgroup]], uint3 ngrid [[threadgroups_per_grid]]
 
 #define bdim (bdim3.x)
+// column loop of a per-row kernel whose columns may be split over grid y
+#define COLS(i, n) for (int i = int(bid.y * bdim + tid); i < (n); i += int(bdim * ngrid.y))
 typedef device const uchar* wptr_t;
 
 inline float h2f(ushort h) { return float(as_type<half>(h)); }
@@ -648,18 +650,20 @@ struct DF3264 {
     }
 };
 
+// chunks [c0, c1) of 64 along k; beta 0 store, 1 accumulate, 2 atomic add
+// (split-k partials)
 template <typename Q, int T>
 void sg_body(wptr_t W, int k, int rows, int row0, device const float* X, int ldx, threadgroup const int* xs,
              device float* Y, int ldy, threadgroup const int* ys, int beta, threadgroup uchar* smem, uint tid, uint sg,
-             uint lane) {
+             uint lane, int c0 = 0, int c1 = 1 << 30) {
     threadgroup half* Ws = (threadgroup half*)smem;
     threadgroup half* Xs = Ws + SG_R * SG_LDS;
     const int rb = (k / 256) * Q::BYTES;
     simdgroup_float8x8 acc[T / 8][2];
     for (int i = 0; i < T / 8; i++)
         for (int j = 0; j < 2; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
-    const int nch = k / SG_KC;
-    for (int c = 0; c < nch; c++) {
+    const int nch = min(k / SG_KC, c1);
+    for (int c = c0; c < nch; c++) {
         {
             const int r = int(tid) >> 1, hp = int(tid) & 1;
             threadgroup half* dst = Ws + r * SG_LDS;
@@ -697,7 +701,10 @@ void sg_body(wptr_t W, int k, int rows, int row0, device const float* X, int ldx
         const int row = row0 + int(sg) * 16 + rr;
         if (row < rows && ys[t] >= 0) {
             device float* y = Y + (ulong)ys[t] * ldy + row;
-            *y = beta ? *y + cs[idx] : cs[idx];
+            if (beta == 2)
+                atomic_fetch_add_explicit((device atomic_float*)y, cs[idx], memory_order_relaxed);
+            else
+                *y = beta ? *y + cs[idx] : cs[idx];
         }
     }
 }
@@ -713,8 +720,10 @@ void sg_body(wptr_t W, int k, int rows, int row0, device const float* X, int ldx
         const int t0 = int(bid.y) * T;                                                             \
         if (int(tid) < T) xs[tid] = t0 + int(tid) < a.n ? t0 + int(tid) : -1;                      \
         SYNC;                                                                                      \
-        sg_body<Q, T>(a.W, a.k, a.rows, int(bid.x) * SG_R, a.X, a.ldx, xs, a.Y, a.ldy, xs, a.beta, \
-                      smem, tid, sg, lane);                                                        \
+        /* split-k over grid z: equal runs of 64-chunks, atomically added */                    \
+        const int nch = a.k / SG_KC, per = (nch + int(ngrid.z) - 1) / int(ngrid.z);                \
+        sg_body<Q, T>(a.W, a.k, a.rows, int(bid.x) * SG_R, a.X, a.ldx, xs, a.Y, a.ldy, xs,         \
+                      ngrid.z > 1 ? 2 : a.beta, smem, tid, sg, lane, int(bid.z) * per, int(bid.z + 1) * per); \
     }
 SGD_KERNEL(mms8_q4k, DQ4K64, 8)
 SGD_KERNEL(mms8_q6k, DQ6K64, 8)
@@ -743,6 +752,17 @@ SGD_KERNEL(mms64_f32, DF3264, 64)
     }
 SGG_KERNEL(grps32_q4k, DQ4K64, 32)
 SGG_KERNEL(grps32_q6k, DQ6K64, 32)
+SGG_KERNEL(grps16_q4k, DQ4K64, 16)
+SGG_KERNEL(grps16_q6k, DQ6K64, 16)
+
+// Y[t][0..cols) = 0 for t < grid x (columns over grid y)
+struct ZeroArgs {
+    device float* Y;
+    int ldy, cols;
+};
+kernel void zero_rows(constant ZeroArgs& a [[buffer(0)]], TG_ARGS) {
+    COLS(i, a.cols) a.Y[(ulong)bid.x * a.ldy + i] = 0.f;
+}
 
 // dst[idx[i]] = src[i] (rows of h)
 struct RowsArgs {
@@ -831,10 +851,12 @@ struct HcMeanArgs {
     device float* mixed;
     int h, hc;
 };
+// (hc_mean, hc_combine, moe_reduce, swiglu: the columns may be split over
+// grid y; Dev::launch widens them)
 kernel void hc_mean(constant HcMeanArgs& a [[buffer(0)]], TG_ARGS) {
     const int t = int(bid.x);
     const float inv = 1.f / a.hc;
-    for (int d = int(tid); d < a.h; d += int(bdim)) {
+    COLS(d, a.h) {
         float m = 0.f;
         for (int s = 0; s < a.hc; s++) {
             const ulong o = (ulong)t * a.h * a.hc + (ulong)s * a.h + d;
@@ -853,7 +875,7 @@ struct HcCombArgs {
 };
 kernel void hc_combine(constant HcCombArgs& a [[buffer(0)]], TG_ARGS) {
     const int t = int(bid.x);
-    for (int i = int(tid); i < a.h * a.hc; i += int(bdim)) {
+    COLS(i, a.h * a.hc) {
         const int s = i / a.h, d = i % a.h;
         a.res[(ulong)t * a.h * a.hc + i] += 2.f * sigm(a.inj[t * a.hc + s]) * a.out[(ulong)t * a.h + d];
     }
@@ -886,7 +908,7 @@ struct MoeRedArgs {
 kernel void moe_reduce(constant MoeRedArgs& a [[buffer(0)]], TG_ARGS) {
     const int t = int(bid.x);
     const float g = sigm(a.shg[t]);
-    for (int d = int(tid); d < a.h; d += int(bdim)) {
+    COLS(d, a.h) {
         float s = g * a.sh[(ulong)t * a.h + d];
         for (int k = 0; k < a.topk; k++) s += a.pw[t * a.topk + k] * a.Yp[(ulong)a.pidx[t * a.topk + k] * a.h + d];
         a.out[(ulong)t * a.h + d] = s;
@@ -1775,15 +1797,26 @@ kernel void moe_group(constant MoeGroupArgs& a [[buffer(0)]], TG_ARGS) {
     SYNC_ALL;
     for (int p = int(tid); p < a.P; p += int(bdim)) rk[p] = ushort(atomic_fetch_add_explicit(&cnt[a.sel[p]], 1, memory_order_relaxed));
     SYNC;
-    if (tid == 0) {
-        int g = 0;
-        for (int e = 0; e < a.ne; e++) {
-            goff[e] = g;
-            g += (atomic_load_explicit(&cnt[e], memory_order_relaxed) + a.S - 1) / a.S;
+    {
+        // group offsets: exclusive prefix sum of ceil(count / S) over experts
+        // (ne <= bdim = 1024: one expert per thread)
+        threadgroup int wsum[32];
+        const int e = int(tid);
+        const int c = e < a.ne ? (atomic_load_explicit(&cnt[e], memory_order_relaxed) + a.S - 1) / a.S : 0;
+        const int ex = simd_prefix_exclusive_sum(c);
+        if (lane == 31) wsum[sg] = ex + c;
+        SYNC;
+        if (sg == 0) {
+            const int nsg = int(bdim) / 32;
+            const int v = int(lane) < nsg ? wsum[lane] : 0;
+            const int ex2 = simd_prefix_exclusive_sum(v);
+            if (int(lane) < nsg) wsum[lane] = ex2;
+            if (int(lane) == nsg - 1) *a.ng = ex2 + v;
         }
-        *a.ng = g;
+        SYNC;
+        if (e < a.ne) goff[e] = ex + wsum[sg];
+        SYNC;
     }
-    SYNC;
     for (int e = int(tid); e < a.ne; e += int(bdim)) {
         const int ngr = (atomic_load_explicit(&cnt[e], memory_order_relaxed) + a.S - 1) / a.S;
         for (int q = 0; q < ngr; q++) {

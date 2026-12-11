@@ -1006,7 +1006,6 @@ impl Qwen4Gpu {
             self.hc_mix(&lw.hc_ffn, s.res, n, s.cur)?;
             self.mark(4, &mut tg);
             let t_moe = std::time::Instant::now();
-            d.mm(&lw.router, s.cur, h, s.logits_r, c.n_expert, n, false)?;
             if !self.cache.direct.is_empty() {
                 // unified memory: route and run every expert on the GPU, in order
                 self.moe_gpu(li, n)?;
@@ -1016,6 +1015,7 @@ impl Qwen4Gpu {
                 d.launch("hc_combine", (n as u32, 1, 1), 256, &[A::P(s.res), A::P(s.out), A::P(s.inj), A::I(h as i32), A::I(hc as i32)])?;
                 continue;
             }
+            d.mm(&lw.router, s.cur, h, s.logits_r, c.n_expert, n, false)?;
             let st_l = d.get(s.logits_r, n * c.n_expert * 4)?;
             let st_c = d.get(s.cur, n * h * 4)?;
             // shared expert (queued; runs while the host routes)
@@ -1072,8 +1072,10 @@ impl Qwen4Gpu {
         let s = &self.sc;
         let cd = 2 * c.d_state * c.n_kh + c.d_inner;
         let qw = cd + c.d_inner;
+        d.par_begin();
         d.mm(&w.qkvz, s.cur, c.hidden, s.big, qw, n, false)?;
         d.mm(&w.ba, s.cur, c.hidden, s.ba, 2 * c.n_vh, n, false)?;
+        d.par_end();
         d.launch("gdn_conv", (cd.div_ceil(256) as u32, n_runs as u32, 1), 256, &[A::P(s.big), A::I(qw as i32), A::P(s.runs), A::P(self.cstate[li]), A::I(cd as i32), A::P(w.conv), A::I(c.conv_k as i32), A::P(s.big2)])?;
         d.launch("gdn_prep", (n as u32, 1, 1), 128, &[A::P(s.big2), A::I(cd as i32), A::I(c.n_kh as i32), A::I(c.d_state as i32), A::P(s.ba), A::I((2 * c.n_vh) as i32), A::I(c.n_vh as i32), A::P(w.dt_bias), A::P(w.a), A::P(s.decay), A::P(s.beta), A::F(c.eps)])?;
         anyhow::ensure!(c.d_state == 128 && c.d_inner / c.n_vh == 128, "gdn kernel is specialised for 128x128 heads");
@@ -1087,9 +1089,11 @@ impl Qwen4Gpu {
         let s = &self.sc;
         let (nh, nkv, hd) = (c.n_head, c.n_kv, c.head_dim);
         let ldq = 2 * nh * hd;
+        d.par_begin();
         d.mm(&w.q, s.cur, c.hidden, s.big, ldq, n, false)?;
         d.mm(&w.k, s.cur, c.hidden, s.kx, nkv * hd, n, false)?;
         d.mm(&w.v, s.cur, c.hidden, s.vx, nkv * hd, n, false)?;
+        d.par_end();
         anyhow::ensure!(hd == 256, "attention kernels assume head_dim 256");
         if self.kv_q4 {
             d.launch("attn_prep_tq", (n as u32, nh as u32, 1), 256, &[A::P(s.big), A::I(ldq as i32), A::P(s.kx), A::P(s.vx), A::I((nkv * hd) as i32), A::P(s.slot), A::P(s.pos), A::P(w.qn), A::P(w.kn), A::P(self.inv_freq), A::I(c.n_rot as i32), A::I(nh as i32), A::I(nkv as i32), A::I(hd as i32), A::F(c.eps), A::P(s.q), A::P(self.kc[ai]), A::P(self.ksc[ai]), A::P(self.vc[ai]), A::P(self.vsc[ai]), A::I(self.max_seq as i32), A::P(self.tq_signs)])?;
@@ -1144,35 +1148,46 @@ impl Qwen4Gpu {
         let d = &self.dev;
         let s = &self.sc;
         let lw = &self.layers[li];
+        anyhow::ensure!(ne <= 1024 && topk <= 64, "GPU routing supports up to 1024 experts, top-64");
+        // the shared expert and the routing chain are independent: run them
+        // side by side in three windows
+        d.par_begin();
+        d.mm(&lw.router, s.cur, h, s.logits_r, ne, n, false)?;
         d.mm(&lw.sh_inp, s.cur, h, s.shg, 1, n, false)?;
         d.mm(&lw.sh_gate, s.cur, h, s.shgu, 2 * ffs, n, false)?;
         d.mm(&lw.sh_up, s.cur, h, s.shgu + (ffs * 4) as u64, 2 * ffs, n, false)?;
+        d.par_end();
+        d.par_begin();
         d.launch("swiglu", (n as u32, 1, 1), 256, &[A::P(s.shgu), A::P(s.shgu + (ffs * 4) as u64), A::I((2 * ffs) as i32), A::P(s.sha), A::I(ffs as i32), A::I(ffs as i32)])?;
-        d.mm(&lw.sh_down, s.sha, ffs, s.sh, h, n, false)?;
-        anyhow::ensure!(ne <= 1024 && topk <= 64, "GPU routing supports up to 1024 experts, top-64");
         d.launch("moe_route", (n as u32, 1, 1), 256, &[A::P(s.logits_r), A::I(ne as i32), A::I(topk as i32), A::P(s.sel), A::P(s.pw), A::P(s.pidx)])?;
+        d.par_end();
         let p = n * topk;
-        let tc = n >= crate::mmt_min();
-        let gs = if tc { 32 } else { 8 };
+        anyhow::ensure!(p <= 8192, "GPU routing handles up to 8192 (token, expert) pairs per step");
+        // slots per expert group: GEMV-style 8 for a few tokens, then MMA
+        // groups sized to the expected pairs per expert (less padding)
+        let gs = if n < crate::mmt_min() {
+            8
+        } else if p >= 24 * ne {
+            32
+        } else {
+            16
+        };
         let gmax = p.div_ceil(gs) + ne.min(p);
         let (b, st) = self.cache.direct[li];
+        d.par_begin();
+        d.mm(&lw.sh_down, s.sha, ffs, s.sh, h, n, false)?;
         d.launch(
             "moe_group",
             (1, 1, 1),
             1024,
             &[A::P(s.sel), A::I(p as i32), A::I(ne as i32), A::I(gs as i32), A::I(topk as i32), A::I(gmax as i32), A::P(b[0]), A::P(b[1]), A::P(b[2]), A::P(st[0]), A::P(st[1]), A::P(s.wg), A::P(s.wu), A::P(s.wd), A::P(s.g_x), A::P(s.g_c), A::P(s.g_p), A::P(s.ngd)],
         )?;
+        d.par_end();
         let (gt, dt) = (lw.eh.gate.t, lw.down_t);
         let rows = (gmax * gs) as u32;
-        if tc {
-            d.grp2(gt, s.wg, s.wu, s.g_x, s.g_c, s.cur, h, n, s.gp, s.up, ff, h, ff, gmax, s.ngd)?;
-            d.launch("swiglu", (rows, 1, 1), 256, &[A::P(s.gp), A::P(s.up), A::I(ff as i32), A::P(s.ap), A::I(ff as i32), A::I(ff as i32)])?;
-            d.grpt(dt, s.wd, s.g_c, s.g_p, s.ap, ff, s.yp, h, ff, h, gmax, s.ngd)?;
-        } else {
-            d.grp2(gt, s.wg, s.wu, s.g_x, s.g_c, s.cur, h, n, s.gp, s.up, ff, h, ff, gmax, s.ngd)?;
-            d.launch("swiglu", (rows, 1, 1), 256, &[A::P(s.gp), A::P(s.up), A::I(ff as i32), A::P(s.ap), A::I(ff as i32), A::I(ff as i32)])?;
-            d.grp(dt, s.wd, s.g_c, s.g_p, s.ap, ff, rows as usize, s.yp, h, ff, h, gmax, s.ngd)?;
-        }
+        d.grpn(gt, gs, s.wg, s.wu, s.g_x, s.g_c, s.cur, h, s.gp, s.up, ff, h, ff, gmax, s.ngd)?;
+        d.launch("swiglu", (rows, 1, 1), 256, &[A::P(s.gp), A::P(s.up), A::I(ff as i32), A::P(s.ap), A::I(ff as i32), A::I(ff as i32)])?;
+        d.grpn(dt, gs, s.wd, 0, s.g_c, s.g_p, s.ap, ff, s.yp, 0, h, ff, h, gmax, s.ngd)?;
         self.cache.hits += p as u64;
         d.launch("moe_reduce", (n as u32, 1, 1), 256, &[A::P(s.sh), A::P(s.shg), A::P(s.yp), A::P(s.pidx), A::P(s.pw), A::P(s.out), A::I(h as i32), A::I(topk as i32)])
     }

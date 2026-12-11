@@ -26,6 +26,16 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    // ls=<prefix>: tensors (type, dims, MB) whose names start with prefix
+    if let Some(pre) = std::env::args().find_map(|a| a.strip_prefix("ls=").map(str::to_string)) {
+        let mut names: Vec<&String> = g.tensors.keys().filter(|n| n.starts_with(&pre)).collect();
+        names.sort();
+        for n in names {
+            let t = g.tensor(n)?;
+            println!("{n:<40} type {:>3} dims {:?} {:.2} MB", t.ggml_type, t.dims, g.tensor_data(n)?.len() as f64 / 1e6);
+        }
+        return Ok(());
+    }
     // moe=1: decode-shaped grouped expert matmuls (P distinct experts, one
     // token each, 8-slot groups) on layer 0's routed experts
     if std::env::args().any(|a| a == "moe=1") {
@@ -85,7 +95,8 @@ fn main() -> anyhow::Result<()> {
         let rows = (t.dims[1] as usize).min(1024);
         let w = unsafe { WMat::new(wt, k, rows, &g.tensor_data(name)?[..wt.row_bytes(k) * rows]) };
         let gw = dev.upload_w(&w)?;
-        for &n in &[1usize, 3, 8, 13, 40, 100] {
+        let checks: &[usize] = if std::env::args().any(|a| a == "nocheck=1") { &[] } else { &[1, 3, 8, 13, 40, 100] };
+        for &n in checks {
             let mut x = vec![0f32; n * k];
             let mut s = 12345u64;
             for v in x.iter_mut() {
@@ -117,12 +128,15 @@ fn main() -> anyhow::Result<()> {
             let all = t.dims[1..].iter().product::<u64>() as usize;
             let w = unsafe { WMat::new(wt, k, all, &g.tensor_data(name)?[..wt.row_bytes(k) * all]) };
             let gw = dev.upload_w(&w)?;
-            for &n in &[1usize, 2, 8, 32, 128, 512] {
+            let ns: Vec<usize> = std::env::args().find_map(|a| a.strip_prefix("ns=").map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())).unwrap_or(vec![1, 2, 8, 32, 128, 512]);
+            for &n in &ns {
                 let xp = dev.alloc(n * k * 4)?;
                 let yp = dev.alloc(n * all * 4)?;
-                dev.mm(&gw, xp, k, yp, all, n, false)?;
+                for _ in 0..100 {
+                    dev.mm(&gw, xp, k, yp, all, n, false)?;
+                }
                 dev.sync()?;
-                let reps = 10;
+                let reps = 100;
                 let t0 = std::time::Instant::now();
                 for _ in 0..reps {
                     dev.mm(&gw, xp, k, yp, all, n, false)?;

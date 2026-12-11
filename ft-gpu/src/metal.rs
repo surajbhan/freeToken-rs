@@ -17,7 +17,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLLibrary,
     MTLResidencySet, MTLResidencySetDescriptor, MTLResourceOptions, MTLSize,
 };
 use std::cell::{Cell, RefCell};
@@ -64,8 +64,17 @@ pub struct Dev {
     sg_min: usize,
     mv_rows: usize,
     mv_threads: u32,
+    /// concurrent encoder (FT_METAL_CONC, default on) and the depth of open
+    /// par windows (dispatches inside one need no ordering among themselves)
+    conc: bool,
+    par: Cell<u32>,
+    /// split-k for few-tile long-k GEMMs (FT_SPLITK=1; atomic adds make the
+    /// results run-to-run nondeterministic, for ~2% prefill)
+    splitk: bool,
     /// FT_KPROF=1: run every dispatch alone and total its GPU time per kernel
-    kprof: Option<RefCell<HashMap<String, (u64, f64)>>>,
+    kprof: Option<RefCell<HashMap<String, (u64, f64, usize)>>>,
+    ktag: RefCell<String>,
+    kbytes: Cell<usize>,
 }
 
 // The engine thread owns the Dev exclusively; Metal objects are thread-safe.
@@ -124,8 +133,13 @@ impl Dev {
             mapped: 0,
             barrier: std::env::var("FT_METAL_BARRIER").map_or(false, |v| v == "1"),
             old_mv: std::env::var("FT_OLDMV").map_or(false, |v| v == "1"),
+            conc: std::env::var("FT_METAL_CONC").map_or(true, |v| v != "0"),
+            par: Cell::new(0),
+            splitk: std::env::var("FT_SPLITK").map_or(false, |v| v == "1"),
             mv_rows: mv_r * mv_nsg,
             mv_threads: 32 * mv_nsg as u32,
+            ktag: RefCell::new(String::new()),
+            kbytes: Cell::new(0),
             kprof: std::env::var("FT_KPROF").ok().filter(|v| v == "1").map(|_| RefCell::new(HashMap::new())),
             sg_min: std::env::var("FT_SG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(3),
         };
@@ -213,7 +227,13 @@ impl Dev {
         let mut cur = self.cur.borrow_mut();
         if cur.is_none() {
             let cb = self.queue.commandBufferWithUnretainedReferences().expect("command buffer");
-            let enc = cb.computeCommandEncoder().expect("compute encoder");
+            // concurrent dispatch: ordering comes from the buffer barrier after
+            // every dispatch outside a par_begin/par_end window
+            let enc = if self.conc {
+                cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent).expect("compute encoder")
+            } else {
+                cb.computeCommandEncoder().expect("compute encoder")
+            };
             *cur = Some((cb, enc));
         }
         cur.as_ref().unwrap().1.clone()
@@ -255,10 +275,16 @@ impl Dev {
                 enc.setThreadgroupMemoryLength_atIndex(smem as usize, 0);
             }
         }
+        // per-token kernels with a column loop: split the columns over grid y
+        // so a few tokens still fill the GPU (the kernels stride by grid y)
+        let grid = match name {
+            "hc_mean" | "hc_combine" | "moe_reduce" if grid.1 == 1 => (grid.0, (64 / grid.0).clamp(1, 8), grid.2),
+            _ => grid,
+        };
         let g = MTLSize { width: grid.0 as usize, height: grid.1 as usize, depth: grid.2 as usize };
         let b = MTLSize { width: block as usize, height: 1, depth: 1 };
         enc.dispatchThreadgroups_threadsPerThreadgroup(g, b);
-        if self.barrier {
+        if self.barrier || (self.conc && self.par.get() == 0) {
             enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         }
         if let Some(kp) = &self.kprof {
@@ -268,9 +294,10 @@ impl Dev {
             cb.waitUntilCompleted();
             let dt = cb.GPUEndTime() - cb.GPUStartTime();
             let mut m = kp.borrow_mut();
-            let e = m.entry(name.to_string()).or_insert((0, 0.0));
+            let e = m.entry(format!("{name}{}", self.ktag.borrow())).or_insert((0, 0.0, 0));
             e.0 += 1;
             e.1 += dt;
+            e.2 += self.kbytes.get();
         }
         Ok(())
     }
@@ -278,14 +305,32 @@ impl Dev {
     /// FT_KPROF=1: GPU time per kernel since the last call (and reset).
     pub fn kprof_report(&self) -> String {
         let Some(kp) = &self.kprof else { return String::new() };
-        let mut v: Vec<(String, (u64, f64))> = kp.borrow_mut().drain().collect();
+        let mut v: Vec<(String, (u64, f64, usize))> = kp.borrow_mut().drain().collect();
         v.sort_by(|a, b| b.1 .1.partial_cmp(&a.1 .1).unwrap());
         let tot: f64 = v.iter().map(|x| x.1 .1).sum();
         let mut out = format!("kprof: {:.1} ms GPU total\n", tot * 1e3);
-        for (n, (c, t)) in v.iter().take(30) {
-            out += &format!("  {n:<20} {c:>7} x {:>8.1} us = {:>8.2} ms ({:.1}%)\n", t * 1e6 / *c as f64, t * 1e3, 100.0 * t / tot);
+        for (n, (c, t, b)) in v.iter().take(40) {
+            let bw = if *b > 0 { format!("  {:.0} GB/s", *b as f64 / t / 1e9) } else { String::new() };
+            out += &format!("  {n:<40} {c:>7} x {:>8.1} us = {:>8.2} ms ({:.1}%){bw}\n", t * 1e6 / *c as f64, t * 1e3, 100.0 * t / tot);
         }
         out
+    }
+
+    /// Open a window of mutually independent dispatches (no barriers between
+    /// them); par_end orders everything after it.
+    pub fn par_begin(&self) {
+        self.par.set(self.par.get() + 1);
+    }
+
+    pub fn par_end(&self) {
+        let p = self.par.get();
+        assert!(p > 0, "par_end without par_begin");
+        self.par.set(p - 1);
+        if p == 1 && self.conc {
+            if let Some((_, enc)) = self.cur.borrow().as_ref() {
+                enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+        }
     }
 
     /// Run everything queued and wait; staged downloads become readable.
@@ -403,6 +448,17 @@ impl Dev {
 
     /// Y[t][r] (+)= sum_c W[r][c] X[t][c] for t < n (f32 activations).
     pub fn mm(&self, w: &GW, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, accumulate: bool) -> Result<()> {
+        if self.kprof.is_some() {
+            *self.ktag.borrow_mut() = format!(" {:?} {}x{} n{}", w.t, w.rows, w.k, n);
+            self.kbytes.set(w.bytes());
+        }
+        let r = self.mm_(w, x, ldx, y, ldy, n, accumulate);
+        self.ktag.borrow_mut().clear();
+        self.kbytes.set(0);
+        r
+    }
+
+    fn mm_(&self, w: &GW, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, accumulate: bool) -> Result<()> {
         anyhow::ensure!(w.k % 256 == 0, "k must be a multiple of 256");
         let sfx = tsfx(w.t)?;
         // simdgroup-matrix tiles from a few tokens up (FT_SG_MIN, default 3)
@@ -410,9 +466,22 @@ impl Dev {
         // 64-row tiles would leave most of the GPU idle)
         if n >= self.sg_min && (w.rows >= 1024 || n > 16) && x % 16 == 0 && ldx % 4 == 0 {
             let tt = if n > 16 { 64 } else { 8 };
+            // few output tiles over a long k: split k across grid z (atomic
+            // adds into a zeroed / accumulated Y)
+            let tiles = w.rows.div_ceil(64) * n.div_ceil(tt);
+            let ks = if tiles < 160 && w.k >= 2048 && self.splitk { (160 / tiles).clamp(1, w.k / 1024) } else { 1 };
+            if ks > 1 && !accumulate {
+                self.launch("zero_rows", (n as u32, w.rows.div_ceil(256).min(8) as u32, 1), 256, &[A::P(y), A::I(ldy as i32), A::I(w.rows as i32)])?;
+                if self.par.get() > 0 {
+                    // inside a par window the zeroing must still precede the adds
+                    if let Some((_, enc)) = self.cur.borrow().as_ref() {
+                        enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    }
+                }
+            }
             return self.launch(
                 &format!("mms{tt}_{sfx}"),
-                (w.rows.div_ceil(64) as u32, n.div_ceil(tt) as u32, 1),
+                (w.rows.div_ceil(64) as u32, n.div_ceil(tt) as u32, ks as u32),
                 128,
                 &[A::P(w.p), A::P(x), A::I(ldx as i32), A::P(y), A::I(ldy as i32), A::I(w.k as i32), A::I(w.rows as i32), A::I(n as i32), A::I(accumulate as i32)],
             );
@@ -472,17 +541,17 @@ impl Dev {
     #[allow(clippy::too_many_arguments)]
     /// Two matrices (gate, up) over the same groups and activations in one
     /// dispatch: y = w(x), y2 = w2(x).
-    pub fn grp2(&self, t: WType, wptr: u64, wptr2: u64, xr: u64, yr: u64, x: u64, ldx: usize, xrows: usize, y: u64, y2: u64, ldy: usize, k: usize, rows: usize, groups: usize, ng: u64) -> Result<()> {
-        if self.old_mv {
-            self.grp(t, wptr, xr, yr, x, ldx, xrows, y, ldy, k, rows, groups, ng)?;
-            return self.grp(t, wptr2, xr, yr, x, ldx, xrows, y2, ldy, k, rows, groups, ng);
-        }
-        let (name, gx, thr) = if xrows >= crate::mmt_min() {
-            (format!("grps32_{}", tsfx(t)?), rows.div_ceil(64), 128)
-        } else {
-            (format!("grpv_{}", tsfx(t)?), rows.div_ceil(self.mv_rows * mv_groups(k)), self.mv_threads)
+    /// Grouped matmul with `slots` (8, 16 or 32) slots per group; with
+    /// wptr2 != 0 a second matrix over the same groups (y2) in the same
+    /// dispatch (gate + up).
+    pub fn grpn(&self, t: WType, slots: usize, wptr: u64, wptr2: u64, xr: u64, yr: u64, x: u64, ldx: usize, y: u64, y2: u64, ldy: usize, k: usize, rows: usize, groups: usize, ng: u64) -> Result<()> {
+        let (name, gx, thr) = match slots {
+            8 => (format!("grpv_{}", tsfx(t)?), rows.div_ceil(self.mv_rows * mv_groups(k)), self.mv_threads),
+            16 | 32 => (format!("grps{slots}_{}", tsfx(t)?), rows.div_ceil(64), 128),
+            _ => bail!("grpn: {slots} slots per group"),
         };
-        self.launch(&name, (gx as u32, groups as u32, 2), thr, &[A::P(wptr), A::P(xr), A::P(yr), A::P(x), A::I(ldx as i32), A::P(y), A::I(ldy as i32), A::I(k as i32), A::I(rows as i32), A::P(ng), A::P(wptr2), A::P(y2)])
+        let z = if wptr2 != 0 { 2 } else { 1 };
+        self.launch(&name, (gx as u32, groups as u32, z), thr, &[A::P(wptr), A::P(xr), A::P(yr), A::P(x), A::I(ldx as i32), A::P(y), A::I(ldy as i32), A::I(k as i32), A::I(rows as i32), A::P(ng), A::P(wptr2), A::P(y2)])
     }
 
     pub fn grp(&self, t: WType, wptr: u64, xr: u64, yr: u64, x: u64, ldx: usize, _xrows: usize, y: u64, ldy: usize, k: usize, rows: usize, groups: usize, ng: u64) -> Result<()> {
