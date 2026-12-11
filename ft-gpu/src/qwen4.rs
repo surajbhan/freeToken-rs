@@ -1110,7 +1110,14 @@ impl Qwen4Gpu {
         d.launch("gdn_conv", (cd.div_ceil(256) as u32, n_runs as u32, 1), 256, &[A::P(s.big), A::I(qw as i32), A::P(s.runs), A::P(self.cstate[li]), A::I(cd as i32), A::P(w.conv), A::I(c.conv_k as i32), A::P(s.big2)])?;
         d.launch("gdn_prep", (n as u32, 1, 1), 128, &[A::P(s.big2), A::I(cd as i32), A::I(c.n_kh as i32), A::I(c.d_state as i32), A::P(s.ba), A::I((2 * c.n_vh) as i32), A::I(c.n_vh as i32), A::P(w.dt_bias), A::P(w.a), A::P(s.decay), A::P(s.beta), A::F(c.eps)])?;
         anyhow::ensure!(c.d_state == 128 && c.d_inner / c.n_vh == 128, "gdn kernel is specialised for 128x128 heads");
-        d.launch("gdn_rec_w", ((n_runs * c.n_vh) as u32, 1, 1), 512, &[A::P(s.big2), A::I(cd as i32), A::P(s.runs), A::P(self.sstate[li]), A::I(c.n_kh as i32), A::I(c.n_vh as i32), A::P(s.decay), A::P(s.beta), A::P(s.big + (cd * 4) as u64), A::I(qw as i32), A::P(w.norm), A::F(c.eps), A::P(s.o)])?;
+        let rec_args = [A::P(s.big2), A::I(cd as i32), A::P(s.runs), A::P(self.sstate[li]), A::I(c.n_kh as i32), A::I(c.n_vh as i32), A::P(s.decay), A::P(s.beta), A::P(s.big + (cd * 4) as u64), A::I(qw as i32), A::P(w.norm), A::F(c.eps), A::P(s.o)];
+        if cfg!(target_os = "macos") {
+            // barrier-free recurrence, then the gated norm in parallel
+            d.launch("gdn_rec_w2", ((n_runs * c.n_vh) as u32, 1, 1), 512, &rec_args)?;
+            d.launch("gdn_out", (n as u32, c.n_vh as u32, 1), 128, &rec_args)?;
+        } else {
+            d.launch("gdn_rec_w", ((n_runs * c.n_vh) as u32, 1, 1), 512, &rec_args)?;
+        }
         d.mm(&w.out, s.o, c.d_inner, s.out, c.hidden, n, false)
     }
 

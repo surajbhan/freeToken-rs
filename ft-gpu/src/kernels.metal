@@ -1390,6 +1390,80 @@ kernel void gdn_rec_w(constant GdnRecArgs& a [[buffer(0)]], TG_ARGS) {
     for (int r = 0; r < 8; r++) *(device float4*)(st + (ulong)(sg * 8 + r) * DK + lane * 4) = s[r];
 }
 
+// Sums over the simdgroup of 8 per-lane values v[0..7] in 9 shuffles
+// (reduce-scatter butterfly instead of 8 x 5): returns the total of row
+// (lane >> 2) & 7, held by the 4 lanes of that row.
+inline float sum8(thread const float* v, uint lane) {
+    const bool b = (lane >> 4) & 1, c = (lane >> 3) & 1, d = (lane >> 2) & 1;
+    float w[4], x[2];
+    for (int i = 0; i < 4; i++) w[i] = (b ? v[4 + i] : v[i]) + simd_shuffle_xor(b ? v[i] : v[4 + i], ushort(16));
+    for (int i = 0; i < 2; i++) x[i] = (c ? w[2 + i] : w[i]) + simd_shuffle_xor(c ? w[i] : w[2 + i], ushort(8));
+    float y = (d ? x[1] : x[0]) + simd_shuffle_xor(d ? x[0] : x[1], ushort(4));
+    y += simd_shuffle_xor(y, ushort(1));
+    y += simd_shuffle_xor(y, ushort(2));
+    return y;
+}
+
+// gdn_rec_w without the per-token epilogue: the token loop has no
+// threadgroup barriers (each simdgroup owns 8 state rows and writes its 8
+// raw outputs); gdn_out applies rmsnorm * w * sigmoid(z) over all tokens in
+// parallel. The next token's operands are loaded before the current update.
+kernel void gdn_rec_w2(constant GdnRecArgs& a [[buffer(0)]], TG_ARGS) {
+    const int DK = 128;
+    const int run = int(bid.x) / a.nvh, hv = int(bid.x) % a.nvh;
+    const int slot = a.runs[3 * run], e0 = a.runs[3 * run + 1], cnt = a.runs[3 * run + 2];
+    const int kh = hv % a.nkh, kd = a.nkh * DK;
+    device float* st = a.S + ((ulong)slot * a.nvh + hv) * DK * DK;
+    float4 s[8];
+    for (int r = 0; r < 8; r++) s[r] = *(device const float4*)(st + (ulong)(sg * 8 + r) * DK + lane * 4);
+    if (cnt > 0) {
+        device const float* y = a.Y + (ulong)e0 * a.cd;
+        float4 kk = *(device const float4*)(y + kd + kh * DK + lane * 4);
+        float4 qq = *(device const float4*)(y + kh * DK + lane * 4);
+        float dc = a.decay[e0 * a.nvh + hv], bt = a.beta[e0 * a.nvh + hv];
+        float vr = lane < 8 ? y[2 * kd + hv * DK + sg * 8 + lane] : 0.f;
+        for (int e = e0; e < e0 + cnt; e++) {
+            // prefetch token e + 1
+            const int en = min(e + 1, e0 + cnt - 1);
+            device const float* yn = a.Y + (ulong)en * a.cd;
+            const float4 kn = *(device const float4*)(yn + kd + kh * DK + lane * 4);
+            const float4 qn = *(device const float4*)(yn + kh * DK + lane * 4);
+            const float dcn = a.decay[en * a.nvh + hv], btn = a.beta[en * a.nvh + hv];
+            const float vrn = lane < 8 ? yn[2 * kd + hv * DK + sg * 8 + lane] : 0.f;
+            float p[8];
+            for (int r = 0; r < 8; r++) {
+                s[r] *= dc;
+                p[r] = dot(s[r], kk);
+            }
+            // lanes 4r..4r+3 hold row r's S k; row r's value v is lane r's vr
+            const float skr = sum8(p, lane);
+            const float dr = (simd_shuffle(vr, ushort((lane >> 2) & 7)) - skr) * bt;
+            for (int r = 0; r < 8; r++) {
+                s[r] += simd_shuffle(dr, ushort(4 * r)) * kk;
+                p[r] = dot(s[r], qq);
+            }
+            const float o = sum8(p, lane);
+            if ((lane & 3) == 0) a.O[(ulong)e * a.nvh * DK + hv * DK + sg * 8 + (lane >> 2)] = o;
+            kk = kn;
+            qq = qn;
+            dc = dcn;
+            bt = btn;
+            vr = vrn;
+        }
+    }
+    for (int r = 0; r < 8; r++) *(device float4*)(st + (ulong)(sg * 8 + r) * DK + lane * 4) = s[r];
+}
+// O[e][hv][:] = rmsnorm(O) * nw * sigmoid(z): grid (n, nvh), 128 threads
+kernel void gdn_out(constant GdnRecArgs& a [[buffer(0)]], TG_ARGS) {
+    const int DK = 128;
+    const int e = int(bid.x), hv = int(bid.y), j = int(tid);
+    threadgroup float red[32];
+    device float* o = a.O + (ulong)e * a.nvh * DK + hv * DK;
+    const float v = o[j];
+    const float tot = block_sum(v * v, tid, bdim, lane, sg, red);
+    o[j] = v * rsqrt(tot / DK + a.eps) * a.nw[j] * sigm(a.Z[(ulong)e * a.ldz + hv * DK + j]);
+}
+
 // ---- gated attention
 
 // rmsnorm * g then partial NeoX rope (first n_rot dims) of one vector held
