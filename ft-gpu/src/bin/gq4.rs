@@ -229,16 +229,30 @@ fn main() -> anyhow::Result<()> {
             println!("cache-hit TTFT ({follow} new tokens on {n} cached): {th:.3}s");
             eprintln!("{}", m.report());
             let t = Instant::now();
+            let mut ids = Vec::new();
             for _ in 0..gen {
                 let lg = m.forward(&[(0, last)], &[true])?;
                 last = argmax(&lg[0]) as u32;
+                ids.push(last);
             }
             println!("decode at ctx {}: {:.1} tok/s", n + follow, gen as f64 / t.elapsed().as_secs_f64());
+            if argn("show", 0) == 1 {
+                println!("ids {ids:?}");
+            }
             // more users: each slot gets its own long context, then batched decode
             let users = argn("users", 1).min(batch);
             if users > 1 {
                 let mut last = vec![0u32; users];
-                for u in 1..users {
+                // clone=1: copy user 0's state instead of prefilling (decode
+                // timing only; attention reads the same amount either way)
+                if argn("clone", 0) == 1 {
+                    let snap = m.snapshot(0)?;
+                    for u in 1..users {
+                        m.restore(u, &snap)?;
+                        last[u] = (1000 + u) as u32;
+                    }
+                }
+                for u in (1..users).filter(|_| argn("clone", 0) == 0) {
                     m.reset_slot(u)?;
                     let off = (u * 7919) % base.len();
                     let toks: Vec<u32> = base.iter().cycle().skip(off).take(n).copied().collect();
@@ -265,6 +279,9 @@ fn main() -> anyhow::Result<()> {
                         let lg = m.forward(&e, &vec![true; users])?;
                         for u in 0..users {
                             last[u] = argmax(&lg[u]) as u32;
+                        }
+                        if !warm && argn("show", 0) == 1 {
+                            println!("step {last:?}");
                         }
                     }
                     if !warm {

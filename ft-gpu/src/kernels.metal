@@ -1719,6 +1719,149 @@ kernel void attn_fa256(constant FaArgs& a [[buffer(0)]], TG_ARGS) {
     a.O[((ulong)e * a.nh + h) * 256 + i] = o;
 }
 
+// ---- GQA flash-decoding over the 4-bit (TQ) cache: one simdgroup per
+// (single-token tile, KV head, key split z); the G = 8 query heads of the KV
+// head are the rows of 8x8 simdgroup-matrix tiles, so each K/V byte is read
+// once per token (not once per query head). Head dims are permuted so a
+// lane's operands are contiguous bytes: for S = Q K^T, k-step s / B row m is
+// dim m*32 + s (a lane's 32 dims of a key = 16 bytes); for O = P V the lane
+// with column pair cp holds output dims cp*64 + 2f + {0, 1} of tile f (both
+// nibbles of byte cp*32 + f). The K scale multiplies S columns, the V scale
+// folds into P. Partials (m, l, O) per split go to `part`; attn_fd_comb
+// merges them. Grid (n_tiles, nkv, FD_NS), 32 threads.
+#define FD_NS 16
+struct FdArgs {
+    device const float* Q;
+    device const uchar* Kc;
+    device const uchar* Vc;
+    device const int* slot;
+    device const int* pos;
+    int nh, nkv, max_seq;
+    float scale;
+    device const int* tiles;
+    device const int* L;
+    int lmax;
+    device const int* C;
+    device const uint* BM;
+    int W;
+    device const half* Ksc;
+    device const half* Vsc;
+    device float* part;
+};
+kernel void attn_fd(constant FdArgs& a [[buffer(0)]], TG_ARGS) {
+    threadgroup half Qs[8 * 256];
+    threadgroup float tq[16];
+    const int tile = int(bid.x), kvh = int(bid.y), z = int(bid.z);
+    const int e = a.tiles[2 * tile];
+    const int p = a.pos[e], sl = a.slot[e];
+    const bool sparse = a.L != nullptr;
+    if (lane < 16) tq[lane] = TQ_L4[lane];
+    // Qs[g][s*8 + m] = q[g][m*32 + s] * scale
+    for (int i = int(lane); i < 8 * 256; i += 32) {
+        const int g = i >> 8, d = i & 255;
+        Qs[g * 256 + (d & 31) * 8 + (d >> 5)] = half(a.Q[((ulong)e * a.nh + kvh * 8 + g) * 256 + d] * a.scale);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const int fr = ((int(lane) >> 2) & 4) + ((int(lane) >> 1) & 3), cp = ((int(lane) >> 2) & 2) + (int(lane) & 1);
+    const int nkeys = sparse ? a.C[tile] * 4 : p + 1;
+    const int nblk = (nkeys + 7) / 8, per = (nblk + FD_NS - 1) / FD_NS;
+    const int b0 = z * per, b1 = min(nblk, b0 + per);
+    device const int* lst = sparse ? a.L + (ulong)tile * a.lmax : nullptr;
+    device const uint* bm = sparse ? a.BM + (ulong)e * a.W : nullptr;
+    const ulong base = (ulong)sl * a.max_seq;
+    // key j of the list -> position, or -1 if not attended
+    auto key = [&](int j) -> int {
+        if (j >= nkeys) return -1;
+        const int kp = sparse ? 4 * lst[j >> 2] + (j & 3) : j;
+        if (kp > p) return -1;
+        if (sparse) {
+            const int grp = kp >> 2;
+            if (((bm[grp >> 5] >> (grp & 31)) & 1u) == 0u) return -1;
+        }
+        return kp;
+    };
+    simdgroup_float8x8 acc[32];
+    for (int f = 0; f < 32; f++) acc[f] = simdgroup_float8x8(0.f);
+    float m = -INFINITY, l = 0.f;
+    for (int b = b0; b < b1; b++) {
+        const int j0 = b * 8;
+        const int ka = key(j0 + 2 * cp), kb = key(j0 + 2 * cp + 1), kv = key(j0 + fr);
+        const ulong ra = (base + (ka < 0 ? p : ka)) * a.nkv + kvh;
+        const ulong rb = (base + (kb < 0 ? p : kb)) * a.nkv + kvh;
+        const ulong rv = (base + (kv < 0 ? p : kv)) * a.nkv + kvh;
+        const uint4 qa = *(device const uint4*)(a.Kc + ra * 128 + fr * 16);
+        const uint4 qb = *(device const uint4*)(a.Kc + rb * 128 + fr * 16);
+        // S = Q K^T (8 heads x 8 keys)
+        simdgroup_float8x8 S = simdgroup_float8x8(0.f);
+        for (int s = 0; s < 32; s++) {
+            const uint wa = qa[s >> 3] >> (4 * (s & 7)), wb = qb[s >> 3] >> (4 * (s & 7));
+            simdgroup_half8x8 kt, qf;
+            FRAG(half, kt) = half2(tq[wa & 15u], tq[wb & 15u]);
+            simdgroup_load(qf, Qs + s * 8, 256);
+            simdgroup_multiply_accumulate(S, qf, kt, S);
+        }
+        float2 sc = float2(FRAG(float, S));
+        sc.x = ka < 0 ? -INFINITY : sc.x * float(a.Ksc[ra]);
+        sc.y = kb < 0 ? -INFINITY : sc.y * float(a.Ksc[rb]);
+        float mx = max(sc.x, sc.y);
+        mx = max(mx, simd_shuffle_xor(mx, 1));
+        mx = max(mx, simd_shuffle_xor(mx, 8));
+        const float mn = max(m, mx);
+        if (mn == -INFINITY) continue;  // uniform per row; rows differ only by heads
+        const float c = exp(m - mn);
+        const float p0 = exp(sc.x - mn), p1 = exp(sc.y - mn);
+        float rs = p0 + p1;
+        rs += simd_shuffle_xor(rs, 1);
+        rs += simd_shuffle_xor(rs, 8);
+        l = l * c + rs;
+        m = mn;
+        simdgroup_half8x8 P;
+        FRAG(half, P) = half2(p0 * float(a.Vsc[ra]), p1 * float(a.Vsc[rb]));
+        device const uint4* vp = (device const uint4*)(a.Vc + rv * 128 + cp * 32);
+        const uint4 v0 = vp[0], v1 = vp[1];
+        for (int f = 0; f < 32; f++) {
+            const uint4 vv = f < 16 ? v0 : v1;
+            const uint w = vv[(f >> 2) & 3] >> (8 * (f & 3));
+            simdgroup_half8x8 vt;
+            FRAG(half, vt) = half2(tq[w & 15u], tq[(w >> 4) & 15u]);
+            FRAG(float, acc[f]) *= c;
+            simdgroup_multiply_accumulate(acc[f], P, vt, acc[f]);
+        }
+    }
+    // partial record: m[8], l[8], O[8][256] (natural dim order)
+    device float* pr = a.part + (((ulong)tile * a.nkv + kvh) * FD_NS + z) * (16 + 8 * 256);
+    if ((int(lane) & 9) == 0) {
+        pr[fr] = m;
+        pr[8 + fr] = l;
+    }
+    for (int f = 0; f < 32; f++) *(device float2*)(pr + 16 + fr * 256 + cp * 64 + 2 * f) = float2(FRAG(float, acc[f]));
+}
+// merge the FD_NS partials of each (tile, head): grid (n_tiles, nh), 256 threads
+struct FdCombArgs {
+    device const float* part;
+    int nh, nkv;
+    device const int* tiles;
+    device float* O;
+};
+kernel void attn_fd_comb(constant FdCombArgs& a [[buffer(0)]], TG_ARGS) {
+    const int nh = a.nh, nkv = a.nkv;
+    device float* O = a.O;
+    const int tile = int(bid.x), h = int(bid.y), G = nh / nkv, kvh = h / G, g = h % G;
+    const int e = a.tiles[2 * tile];
+    device const float* pr = a.part + ((ulong)tile * nkv + kvh) * FD_NS * (16 + 8 * 256);
+    float M = -INFINITY;
+    for (int z = 0; z < FD_NS; z++) M = max(M, pr[z * (16 + 8 * 256) + g]);
+    float L = 0.f, o = 0.f;
+    for (int z = 0; z < FD_NS; z++) {
+        device const float* q = pr + z * (16 + 8 * 256);
+        if (q[g] == -INFINITY) continue;
+        const float w = exp(q[g] - M);
+        L += q[8 + g] * w;
+        o += q[16 + g * 256 + tid] * w;
+    }
+    O[((ulong)e * nh + h) * 256 + tid] = L > 0.f ? o / L : 0.f;
+}
+
 // ---- simdgroup-matrix flash attention (head_dim 256). One threadgroup per
 // (tile, kv head), 16 simdgroups: pair (rg, rg+8) owns query rows
 // r = rg*8 .. rg*8+7, row r = z*G + g (token z of the tile, query head

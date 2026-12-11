@@ -114,6 +114,9 @@ struct LayerG {
 }
 
 /// Scratch buffers sized for `cap` tokens per step.
+/// key splits of attn_fd (kernels.metal FD_NS)
+const FD_NS: usize = 16;
+
 struct Scratch {
     cap: usize,
     emb: u64,
@@ -169,6 +172,8 @@ struct Scratch {
     runs: u64,
     /// attention tiles: (first entry, count) of up to 64/G entries of one sequence
     tiles: u64,
+    /// flash-decoding partials (Metal): [max_batch][n_kv][FD_NS][16 + 8*256]
+    fdp: u64,
     // head
     hsel: u64,
     logits: u64,
@@ -248,6 +253,8 @@ pub struct Qwen4Gpu {
     pub cache: ExpertCache,
     pub prof: [f64; 4],
     gprof_on: bool,
+    /// GQA flash-decoding for pure-decode steps (FT_FD=0 disables)
+    fd: bool,
     gprof: std::cell::RefCell<[f64; 12]>,
     /// debug: when Some, the residual [n][hc*h] after every mixer and MoE
     pub dump: std::cell::RefCell<Option<Vec<Vec<f32>>>>,
@@ -579,6 +586,7 @@ impl Qwen4Gpu {
             pos: a(cap)?,
             runs: a(3 * cap)?,
             tiles: a(2 * cap)?,
+            fdp: a(max_batch * cfg.n_kv * FD_NS * (16 + 8 * 256))?,
             hsel: a(32 * hcd)?,
             logits: a(32 * cfg.vocab)?,
         };
@@ -686,6 +694,7 @@ impl Qwen4Gpu {
             cache,
             prof: [0.0; 4],
             gprof_on: std::env::var("FT_GPROF").map_or(false, |v| v == "1"),
+            fd: std::env::var("FT_FD").map_or(true, |v| v != "0"),
             dump: std::cell::RefCell::new(None),
             gprof: Default::default(),
             cfg,
@@ -1126,7 +1135,15 @@ impl Qwen4Gpu {
         // tensor-core flash attention; each query tile packs up to 64/G
         // consecutive tokens of one sequence x the G query heads of a KV head
         let (fa_name, fa_grid, fa_block, fa_smem) = d.fa_launch(n_tiles, nh, nkv, longest_run);
+        // pure decode over the 4-bit cache (Metal): GQA flash-decoding (from
+        // 4 sequences; fewer leave it too little parallelism)
+        let fd = cfg!(target_os = "macos") && self.kv_q4 && self.fd && longest_run <= 1 && (4..=self.max_batch).contains(&n_tiles) && nh / nkv == 8;
         let fa = |l: u64, cnt: u64, bm: u64, w: usize, lmax: usize| -> Result<()> {
+            if fd {
+                d.launch("attn_fd", (n_tiles as u32, nkv as u32, FD_NS as u32), 32, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(nh as i32), A::I(nkv as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.tiles), A::P(l), A::I(lmax as i32), A::P(cnt), A::P(bm), A::I(w as i32), A::P(self.ksc[ai]), A::P(self.vsc[ai]), A::P(s.fdp)])?;
+                d.launch("attn_fd_comb", (n_tiles as u32, nh as u32, 1), 256, &[A::P(s.fdp), A::I(nh as i32), A::I(nkv as i32), A::P(s.tiles), A::P(s.o)])?;
+                return d.launch("attn_unrot", (n as u32, nh as u32, 1), 256, &[A::P(s.o), A::P(s.big), A::I(ldq as i32), A::I(nh as i32), A::P(self.tq_signs)]);
+            }
             d.launch_smem(fa_name, fa_grid, fa_block, fa_smem, &[A::P(s.q), A::P(self.kc[ai]), A::P(self.vc[ai]), A::P(s.slot), A::P(s.pos), A::I(n as i32), A::I(nh as i32), A::I(nkv as i32), A::I(self.max_seq as i32), A::F(1.0 / (hd as f32).sqrt()), A::P(s.big), A::I(ldq as i32), A::P(s.o), A::P(s.tiles), A::P(l), A::I(lmax as i32), A::P(cnt), A::P(bm), A::I(w as i32), A::P(self.ksc[ai]), A::P(self.vsc[ai])])?;
             if self.kv_q4 {
                 d.launch("attn_unrot", (n as u32, nh as u32, 1), 256, &[A::P(s.o), A::P(s.big), A::I(ldq as i32), A::I(nh as i32), A::P(self.tq_signs)])?;
