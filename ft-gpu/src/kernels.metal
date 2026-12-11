@@ -789,6 +789,186 @@ SGD_KERNEL(mms64_q6k, DQ6K64, 64)
 SGD_KERNEL(mms64_bf16, DBF1664, 64)
 SGD_KERNEL(mms64_f32, DF3264, 64)
 
+// Small-batch GEMM (decode steps, n <= 16; bf16 / f32): a threadgroup owns R rows and
+// 8 tokens (grid y: token blocks); its 4 simdgroups split k into contiguous
+// runs. Each simdgroup dequantizes its own 32-wide k chunks into a private
+// tile (no threadgroup barriers in the loop) and multiplies with simdgroup
+// matrices; the 4 partial sums are added in a fixed order at the end.
+template <typename Q, int R, int KC>
+void mmd_body(constant MmArgs& a, threadgroup uchar* smem, uint3 bid, uint tid, uint sg, uint lane) {
+    constexpr int LDS = KC + 8;
+    threadgroup half* Ws = (threadgroup half*)smem + sg * (R + 8) * LDS;
+    threadgroup half* Xs = Ws + R * LDS;
+    const int row0 = int(bid.x) * R, t0 = int(bid.y) * 8;
+    const int rb = (a.k / 256) * Q::BYTES;
+    const int nch = a.k / KC, per = (nch + 3) / 4;
+    const int c0 = int(sg) * per, c1 = min(nch, c0 + per);
+    simdgroup_float8x8 acc[R / 8];
+    for (int j = 0; j < R / 8; j++) acc[j] = simdgroup_float8x8(0.f);
+    for (int c = c0; c < c1; c++) {
+        for (int u = int(lane); u < R * 2; u += 32) {
+            const int r = u >> 1, part = u & 1;
+            if (KC == 32) {
+                threadgroup half* dst = Ws + r * LDS + part * 16;
+                if (row0 + r < a.rows) {
+                    Q::deq16(a.W + (ulong)(row0 + r) * rb, c, part, dst);
+                } else {
+                    for (int q = 0; q < 4; q++) *(threadgroup half4*)(dst + 4 * q) = half4(0.h);
+                }
+            } else {
+                threadgroup half* dst = Ws + r * LDS;
+                if (row0 + r < a.rows) {
+                    Q::deq(a.W + (ulong)(row0 + r) * rb, c, part, dst);
+                } else {
+                    for (int q = 0; q < 8; q++) *(threadgroup half4*)(dst + part * 32 + 4 * q) = half4(0.h);
+                }
+            }
+        }
+        for (int u = int(lane); u < 8 * KC / 4; u += 32) {
+            const int t = u / (KC / 4), q = u % (KC / 4);
+            const float4 v = t0 + t < a.n ? *(device const float4*)(a.X + (ulong)(t0 + t) * a.ldx + c * KC + q * 4) : float4(0.f);
+            *(threadgroup half4*)(Xs + t * LDS + q * 4) = half4(v);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int kk = 0; kk < KC / 8; kk++) {
+            simdgroup_half8x8 xb;
+            simdgroup_load(xb, Xs + kk * 8, LDS, ulong2(0, 0), true);
+            for (int j = 0; j < R / 8; j++) {
+                simdgroup_half8x8 wa;
+                simdgroup_load(wa, Ws + j * 8 * LDS + kk * 8, LDS);
+                simdgroup_multiply_accumulate(acc[j], wa, xb, acc[j]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // partials [sg][R][8] (aliases the tiles)
+    SYNC;
+    threadgroup float* red = (threadgroup float*)smem;
+    for (int j = 0; j < R / 8; j++) simdgroup_store(acc[j], red + (sg * R + j * 8) * 8, 8);
+    SYNC;
+    for (int i = int(tid); i < R * 8; i += 128) {
+        const int r = i >> 3, t = i & 7;
+        if (row0 + r >= a.rows || t0 + t >= a.n) continue;
+        const float v = ((red[i] + red[R * 8 + i]) + red[2 * R * 8 + i]) + red[3 * R * 8 + i];
+        device float* y = a.Y + (ulong)(t0 + t) * a.ldy + row0 + r;
+        *y = a.beta ? *y + v : v;
+    }
+}
+#define MMD_KERNEL(NAME, Q, R, KC)                                                       \
+    kernel void NAME(constant MmArgs& a [[buffer(0)]], TG_ARGS) {                        \
+        threadgroup uchar smem[4 * ((R) + 8) * ((KC) + 8) * 2] __attribute__((aligned(16))); \
+        mmd_body<Q, R, KC>(a, smem, bid, tid, sg, lane);                                 \
+    }
+// float weights (q4_K / q6_K use the register-fragment kernels below)
+MMD_KERNEL(mmd_bf16, DBF1664, 16, 32)
+MMD_KERNEL(mmd_f32, DF3264, 16, 32)
+
+// Register-fragment small-batch GEMM (q4_K / q6_K, n <= 8 per grid y).
+// The k order inside a simdgroup MMA is free, so k is permuted per 32-value
+// "set" (16 bytes of the 4-bit array of a row) such that a lane's two A
+// elements are the low and high nibble of one byte: one 32-bit load per lane
+// gives its elements for 4 MMA steps, dequantized straight into registers.
+// The token operand is gathered with the same permutation. No threadgroup
+// memory but the final partials: occupancy is what matters here (M4 Pro,
+// n=8: lm_head 4.7 -> 2.5 ms, about 160 GB/s). A threadgroup owns R rows;
+// its 4 simdgroups split the super-blocks; partials add in a fixed order.
+struct RQ4K {
+    enum { BYTES = 144 };
+    // k offset within the super-block of set g, step i, MMA column m
+    static int kof(int g, int i, int m) { return (g >> 1) * 64 + (g & 1) * 16 + 4 * (m >> 1) + i + 32 * (m & 1); }
+    static void a4(wptr_t b, int g, int cp, thread half2* o) {
+        const int j = g >> 1, hf = g & 1;
+        const float d = h2f(*(device const ushort*)b), dmin = h2f(*(device const ushort*)(b + 2));
+        int s1, n1, s2, n2;
+        scale_min_k4(2 * j, b + 4, s1, n1);
+        scale_min_k4(2 * j + 1, b + 4, s2, n2);
+        const float d1 = d * s1, d2 = d * s2, m1 = dmin * n1, m2 = dmin * n2;
+        const uint u = *(device const uint*)(b + 16 + j * 32 + hf * 16 + 4 * cp);
+        for (int i = 0; i < 4; i++) {
+            const uint v = u >> (8 * i);
+            o[i] = half2(d1 * float(v & 15u) - m1, d2 * float((v >> 4) & 15u) - m2);
+        }
+    }
+};
+struct RQ6K {
+    enum { BYTES = 210 };
+    // set g: half h = g/4, byte group mA = (g/2)%2 (quarters mA, mA+2), hf = g%2
+    static int kof(int g, int i, int m) {
+        return (g >> 2) * 128 + ((g >> 1) & 1) * 32 + (g & 1) * 16 + 4 * (m >> 1) + i + 64 * (m & 1);
+    }
+    static void a4(wptr_t b, int g, int cp, thread half2* o) {
+        const int h = g >> 2, mA = (g >> 1) & 1, hf = g & 1;
+        const float d = h2f(*(device const ushort*)(b + 208));
+        device const char* sc = (device const char*)(b + 192) + h * 8 + hf;
+        const float dl = d * float(sc[2 * mA]), dh = d * float(sc[2 * mA + 4]);
+        const uint ql = ld_u32_2(b + h * 64 + mA * 32 + hf * 16 + 4 * cp);
+        const uint qh = ld_u32_2(b + 128 + h * 32 + hf * 16 + 4 * cp) >> (2 * mA);
+        for (int i = 0; i < 4; i++) {
+            const uint v = ql >> (8 * i), w = qh >> (8 * i);
+            const float lo = float((v & 15u) | ((w & 3u) << 4)), hi = float(((v >> 4) & 15u) | (((w >> 4) & 3u) << 4));
+            o[i] = half2(dl * (lo - 32.f), dh * (hi - 32.f));
+        }
+    }
+};
+template <typename D, int R>
+void mmr_body(constant MmArgs& a, threadgroup uchar* smem, uint3 bid, uint tid, uint sg, uint lane) {
+    const int row0 = int(bid.x) * R, t0 = int(bid.y) * 8;
+    const int nsb = a.k / 256, rb = nsb * D::BYTES;
+    const int per = (nsb + 3) / 4, s0 = int(sg) * per, s1 = min(nsb, s0 + per);
+    // this lane's fragment row and column pair
+    const int fr = ((int(lane) >> 2) & 4) + ((int(lane) >> 1) & 3), cp = ((int(lane) >> 2) & 2) + (int(lane) & 1);
+    simdgroup_float8x8 acc[R / 8];
+    for (int f = 0; f < R / 8; f++) acc[f] = simdgroup_float8x8(0.f);
+    // this lane's B elements are x[t][kof(g, i, fr)] for its two tokens
+    // t = t0 + 2 * cp + {0, 1}, read straight from device memory (staging
+    // x in threadgroup memory halves occupancy: 1.9x slower)
+    const int tb = t0 + 2 * cp;
+    device const float* xa = a.X + (ulong)min(tb, a.n - 1) * a.ldx;
+    device const float* xb2 = a.X + (ulong)min(tb + 1, a.n - 1) * a.ldx;
+    const float za = tb < a.n ? 1.f : 0.f, zb = tb + 1 < a.n ? 1.f : 0.f;
+    for (int sb = s0; sb < s1; sb++) {
+        for (int g = 0; g < 8; g++) {
+            simdgroup_half8x8 xb[4];
+            const int ko = sb * 256 + D::kof(g, 0, fr);
+            for (int i = 0; i < 4; i++) FRAG(half, xb[i]) = half2(za * xa[ko + i], zb * xb2[ko + i]);
+            for (int f = 0; f < R / 8; f++) {
+                const int row = row0 + f * 8 + fr;
+                half2 e[4];
+                if (row < a.rows) {
+                    D::a4(a.W + (ulong)row * rb + sb * D::BYTES, g, cp, e);
+                } else {
+                    for (int i = 0; i < 4; i++) e[i] = half2(0.h);
+                }
+                for (int i = 0; i < 4; i++) {
+                    simdgroup_half8x8 wa;
+                    FRAG(half, wa) = e[i];
+                    simdgroup_multiply_accumulate(acc[f], wa, xb[i], acc[f]);
+                }
+            }
+        }
+    }
+    SYNC;
+    threadgroup float* red = (threadgroup float*)smem;
+    for (int f = 0; f < R / 8; f++) simdgroup_store(acc[f], red + (sg * R + f * 8) * 8, 8);
+    SYNC;
+    for (int i = int(tid); i < R * 8; i += 128) {
+        const int r = i >> 3, t = i & 7;
+        if (row0 + r >= a.rows || t0 + t >= a.n) continue;
+        const float v = ((red[i] + red[R * 8 + i]) + red[2 * R * 8 + i]) + red[3 * R * 8 + i];
+        device float* y = a.Y + (ulong)(t0 + t) * a.ldy + row0 + r;
+        *y = a.beta ? *y + v : v;
+    }
+}
+#define MMR_KERNEL(NAME, D, R)                                                         \
+    kernel void NAME(constant MmArgs& a [[buffer(0)]], TG_ARGS) {                      \
+        threadgroup uchar smem[4 * (R) * 8 * 4] __attribute__((aligned(16)));          \
+        mmr_body<D, R>(a, smem, bid, tid, sg, lane);                                   \
+    }
+MMR_KERNEL(mmr8_q4k, RQ4K, 8)
+MMR_KERNEL(mmr8_q6k, RQ6K, 8)
+MMR_KERNEL(mmr16_q4k, RQ4K, 16)
+MMR_KERNEL(mmr16_q6k, RQ6K, 16)
+
 // grouped (expert groups of T slots): grid (ceil(rows/64), n_groups), 128 threads
 #define SGG_KERNEL(NAME, Q, T)                                                                         \
     kernel void NAME(constant GrpArgs& a [[buffer(0)]], TG_ARGS) {                                     \

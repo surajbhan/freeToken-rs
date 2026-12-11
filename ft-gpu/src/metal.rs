@@ -70,6 +70,8 @@ pub struct Dev {
     par: Cell<u32>,
     /// big-n GEMM / grouped tiles of 2x2 simdgroups (FT_MMX=0 disables)
     mmx: bool,
+    /// small-batch GEMM kernels up to this many tokens (FT_MMD)
+    mmd: usize,
     /// split-k for few-tile long-k GEMMs (FT_SPLITK=1; atomic adds make the
     /// results run-to-run nondeterministic, for ~2% prefill)
     splitk: bool,
@@ -138,6 +140,7 @@ impl Dev {
             conc: std::env::var("FT_METAL_CONC").map_or(true, |v| v != "0"),
             par: Cell::new(0),
             mmx: std::env::var("FT_MMX").map_or(true, |v| v != "0"),
+            mmd: std::env::var("FT_MMD").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
             splitk: std::env::var("FT_SPLITK").map_or(false, |v| v == "1"),
             mv_rows: mv_r * mv_nsg,
             mv_threads: 32 * mv_nsg as u32,
@@ -469,6 +472,19 @@ impl Dev {
         // 64-row tiles would leave most of the GPU idle)
         // big n: 64x64 tiles of 2x2 simdgroups (FT_MMX=0: the older 64-row
         // tiles)
+        // small batches (decode steps, FT_MMD = largest n, 0 disables):
+        // register-fragment MMA for k-quants, k split over the simdgroups
+        let quant = matches!(w.t, WType::Q4K | WType::Q6K);
+        if n >= self.sg_min && n <= self.mmd && x % 16 == 0 && ldx % 4 == 0 && (quant || w.rows >= 1024) {
+            let name = if quant { format!("mmr{}_{sfx}", if w.rows >= 4096 { 16 } else { 8 }) } else { format!("mmd_{sfx}") };
+            let r = if quant && w.rows < 4096 { 8 } else { 16 };
+            return self.launch(
+                &name,
+                (w.rows.div_ceil(r) as u32, n.div_ceil(8) as u32, 1),
+                128,
+                &[A::P(w.p), A::P(x), A::I(ldx as i32), A::P(y), A::I(ldy as i32), A::I(w.k as i32), A::I(w.rows as i32), A::I(n as i32), A::I(accumulate as i32)],
+            );
+        }
         if n > 64 && x % 16 == 0 && ldx % 4 == 0 && self.mmx {
             return self.launch(
                 &format!("mmx_{sfx}"),
