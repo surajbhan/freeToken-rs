@@ -4,7 +4,11 @@
 //! stored prefix loads that state and prefills only the rest.
 //!
 //! An entry is created explicitly (POST /v1/cache): the server prefills the
-//! prefix without generating and stores the slot's state. Entries are
+//! prefix without generating and stores the slot's state.
+//! It is also created by self-warming: a chat request naming a
+//! `prompt_cache_key` stores the prefix it shares with that key's previous
+//! prompt (the agent's stable part), so agents are cached from their second
+//! turn without an explicit warm-up. Entries are
 //! matched by tokens, so a changed system prompt never hits a stale entry;
 //! the name (e.g. an agent id) is a label for listing / deleting / replacing.
 //!

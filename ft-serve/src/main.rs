@@ -4,6 +4,10 @@
 //! reasoning), POST /v1/completions, GET /v1/models, GET /health,
 //! GET /metrics (Prometheus).
 //!
+//! /v1/models reports the context window (`context_length`, `max_model_len`).
+//! A prompt over it gets OpenAI's 400 `context_length_exceeded`, the limit
+//! named in the message, so clients can compact the conversation and retry.
+//!
 //! Configuration: `key=value` args or FT_<KEY> env vars (args win):
 //!   model=/models/x.gguf  port=8000  host=0.0.0.0  batch=8  ctx=8192
 //!   chunk=64 (prefill tokens per step; 512 with metal)  threads=<cores>  name=<served id>
@@ -80,6 +84,8 @@ struct App {
     store: Arc<std::sync::Mutex<promptcache::PromptStore>>,
     /// the engine supports the prompt cache API
     prompt_cache: bool,
+    /// context window in tokens (prompt + completion)
+    context_length: usize,
 }
 
 fn now() -> u64 {
@@ -88,6 +94,27 @@ fn now() -> u64 {
 
 fn err(code: StatusCode, msg: impl std::fmt::Display) -> Response {
     (code, Json(json!({"error": {"message": msg.to_string(), "type": "invalid_request_error"}}))).into_response()
+}
+
+/// OpenAI's error for a prompt over the context window (code
+/// `context_length_exceeded`, the limit named in the message), so clients
+/// that handle OpenAI's can compact the conversation and retry.
+fn too_long(app: &App, n: usize) -> Option<Response> {
+    (n + 1 >= app.context_length).then(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {
+                "message": format!(
+                    "This model's maximum context length is {} tokens. However, your messages resulted in {n} tokens. Please reduce the length of the messages.",
+                    app.context_length
+                ),
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "context_length_exceeded",
+            }})),
+        )
+            .into_response()
+    })
 }
 
 fn sampling(req: &Value) -> SamplingParams {
@@ -123,7 +150,7 @@ impl App {
         self.metrics.queued.fetch_add(1, Relaxed);
         // OpenAI's name for it; kaman sends the agent id
         let cache_key = req.get("prompt_cache_key").and_then(Value::as_str).map(str::to_string);
-        let job = Job { prompt, max_new, sampling: sampling(req), stop: stops(req), tx, store: None, cache_key };
+        let job = Job { prompt, max_new, sampling: sampling(req), stop: stops(req), tx, store: None, cache_key, queued_at: std::time::Instant::now() };
         let _ = self.jobs.lock().unwrap().send(job);
         rx
     }
@@ -223,6 +250,9 @@ async fn cache_create(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Re
             Err(e) => return err(StatusCode::BAD_REQUEST, e),
         },
     };
+    if let Some(r) = too_long(&app, toks.len()) {
+        return r;
+    }
     let name = req
         .get("name")
         .or_else(|| req.get("agent_id"))
@@ -232,7 +262,7 @@ async fn cache_create(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Re
     let n = toks.len();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     app.metrics.queued.fetch_add(1, Relaxed);
-    let job = Job { prompt: toks, max_new: 0, sampling: SamplingParams::default(), stop: vec![], tx, store: Some(name.clone()), cache_key: None };
+    let job = Job { prompt: toks, max_new: 0, sampling: SamplingParams::default(), stop: vec![], tx, store: Some(name.clone()), cache_key: None, queued_at: std::time::Instant::now() };
     let _ = app.jobs.lock().unwrap().send(job);
     let t0 = std::time::Instant::now();
     while let Some(ev) = rx.recv().await {
@@ -285,6 +315,9 @@ async fn chat_completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -
         Box::new(ThinkToolParser::new(opened, has_tools))
     };
     let prompt = app.codec.encode(&prompt_text);
+    if let Some(r) = too_long(&app, prompt.len()) {
+        return r;
+    }
     let mut rx = app.submit(prompt, &req);
     let id = format!("chatcmpl-{:x}", now() ^ (rand_u64() << 20));
     let model = app.model.clone();
@@ -446,6 +479,9 @@ async fn completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Res
         return err(StatusCode::BAD_REQUEST, "prompt (string) required");
     };
     let prompt = app.codec.encode(p);
+    if let Some(r) = too_long(&app, prompt.len()) {
+        return r;
+    }
     let mut rx = app.submit(prompt, &req);
     let id = format!("cmpl-{:x}", rand_u64());
     let model = app.model.clone();
@@ -505,8 +541,11 @@ async fn completions(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Res
 }
 
 async fn models(State(app): State<Arc<App>>) -> Json<Value> {
-    // clients detect the prompt cache API (POST /v1/cache) from here
+    // clients detect the prompt cache API (POST /v1/cache) and the context
+    // window from here (`context_length` as OpenRouter names it,
+    // `max_model_len` as vLLM does)
     Json(json!({"object": "list", "data": [{"id": app.model, "object": "model", "created": now(), "owned_by": "freetoken-rs",
+        "context_length": app.context_length, "max_model_len": app.context_length,
         "capabilities": {"prompt_cache": app.prompt_cache}}]}))
 }
 
@@ -569,6 +608,7 @@ fn main() -> anyhow::Result<()> {
 
     let metrics = Arc::new(Metrics::default());
     let prompt_cache = engine.state_export();
+    let context_length = engine.max_seq();
     // persistent prompt cache; entries are tagged with the model file
     let cache_dir = match opt("prompt_cache_dir").as_deref() {
         Some("none") | Some("0") => None,
@@ -608,6 +648,7 @@ fn main() -> anyhow::Result<()> {
         api_key: opt("api_key"),
         store,
         prompt_cache,
+        context_length,
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
