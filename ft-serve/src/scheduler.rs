@@ -7,7 +7,7 @@ use crate::chat::Codec;
 use crate::engine::{Engine, Sampler, SamplingParams, SeqWork};
 use ft_llm::bpe::StreamDecoder;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use crate::promptcache::PromptStore;
+use crate::promptcache::{fnv, PromptStore};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
@@ -27,8 +27,8 @@ pub struct Job {
     /// prompt-cache warm-up: prefill the prompt without generating and
     /// store the state under this name (Done reason "cached")
     pub store: Option<String>,
-    /// prompt-cache entry the client names for this request (an agent id,
-    /// OpenAI's `prompt_cache_key`): looked up first
+    /// OpenAI's `prompt_cache_key` (kaman sends the agent id): names the
+    /// entry self-warming saves, and saves it on first sight
     pub cache_key: Option<String>,
     /// when the request arrived (for the per-request log)
     pub queued_at: Instant,
@@ -47,7 +47,6 @@ pub struct Metrics {
     pub errors: AtomicU64,
     pub store_hits: AtomicU64,
     pub store_tokens: AtomicU64,
-    pub store_stale: AtomicU64,
     pub store_auto: AtomicU64,
 }
 
@@ -66,7 +65,6 @@ impl Metrics {
              # TYPE ft_errors_total counter\nft_errors_total{{model=\"{model}\"}} {}\n\
              # TYPE ft_prompt_store_hits_total counter\nft_prompt_store_hits_total{{model=\"{model}\"}} {}\n\
              # TYPE ft_prompt_store_tokens_total counter\nft_prompt_store_tokens_total{{model=\"{model}\"}} {}\n\
-             # TYPE ft_prompt_store_stale_total counter\nft_prompt_store_stale_total{{model=\"{model}\"}} {}\n\
              # TYPE ft_prompt_store_auto_total counter\nft_prompt_store_auto_total{{model=\"{model}\"}} {}\n",
             g(&self.requests),
             g(&self.prompt_tokens),
@@ -79,7 +77,6 @@ impl Metrics {
             g(&self.errors),
             g(&self.store_hits),
             g(&self.store_tokens),
-            g(&self.store_stale),
             g(&self.store_auto),
         )
     }
@@ -102,11 +99,11 @@ struct Seq {
     store: Option<String>,
     cached: usize,
     /// self-warming: save the state under this name once the prefill
-    /// reaches this length (the prefix shared with the key's last prompt)
+    /// reaches this length (the prompt's stable prefix)
     checkpoint: Option<(usize, String)>,
     // per-request log
     key: Option<String>,
-    /// where the reused prefix came from: "named", "stored", "slot" or "none"
+    /// where the reused prefix came from: "stored", "slot" or "none"
     reuse: &'static str,
     queued_at: Instant,
     admitted_at: Instant,
@@ -156,48 +153,21 @@ impl SlotCache {
 
 const SNAPS_PER_SLOT: usize = 2;
 
-/// Self-warming: a keyed request whose prompt shares at least this many
-/// more tokens with the key's previous prompt than can already be reused
-/// stores that shared prefix under the key.
+/// Self-warming saves a prompt's stable prefix only from this length on
+/// (shorter ones prefill in well under a second)
 const AUTO_WARM_MIN: usize = 512;
-/// keys whose last prompt is remembered for self-warming
-const AUTO_WARM_KEYS: usize = 256;
-/// stop this far short of the shared prefix: its last tokens are often a
-/// coincidental match (the leading digits of a time, a shared word)
-const AUTO_WARM_MARGIN: usize = 64;
+/// stable-prefix hashes remembered for self-warming
+const AUTO_WARM_SEEN: usize = 1024;
 
-/// a conversation's first turn adds one message and the reply header after
-/// the agent's stable prefix: a handful of chat markers
-const AUTO_WARM_MAX_TAIL_MARKERS: usize = 6;
-
-/// Self-warming: how much of `prompt` to save as its key's stable prefix,
-/// judged from the key's previous prompt, if that beats the `resume` tokens
-/// already reused.
-///
-/// What two prompts of one key share is the agent's stable prefix only when
-/// they come from different conversations. The next turn of the same
-/// conversation extends its previous prompt, so what they share is that
-/// conversation's history; and a prompt that differs from the previous one
-/// further back than its own last message diverges inside some history too.
-fn warm_point(prev: &[u32], prompt: &[u32], resume: usize, is_special: impl Fn(u32) -> bool) -> Option<usize> {
-    let lcp = prev.iter().zip(prompt).take_while(|(a, b)| a == b).count().min(prompt.len().saturating_sub(1));
-    // the marker that opens each message: the first chat marker the
-    // previous prompt repeats (a BOS token appears only once)
-    let open = prev.iter().copied().filter(|&t| is_special(t)).find(|&t| prev.iter().filter(|&&u| u == t).count() > 1)?;
-    // sharing all of the previous prompt up to its reply header makes this
-    // that conversation's next turn
-    let header = prev.iter().rposition(|&t| t == open)?;
-    if lcp >= header {
-        return None;
-    }
-    // end at a message boundary, the chat marker that opens the first
-    // message the two prompts disagree on; when that lies at or below what
-    // is already reused (they diverge inside one long message, such as a
-    // system prompt that changed) stop a margin short of the divergence
-    let marker = (0..=lcp).rev().find(|&i| is_special(prompt[i])).filter(|&i| i >= resume + AUTO_WARM_MIN);
-    let at = marker.unwrap_or(lcp.saturating_sub(AUTO_WARM_MARGIN));
-    let tail_markers = prompt[at..].iter().filter(|&&t| is_special(t)).count();
-    (at >= resume + AUTO_WARM_MIN && tail_markers <= AUTO_WARM_MAX_TAIL_MARKERS).then_some(at)
+/// Self-warming: the prompt's stable prefix, everything before its first
+/// user message (an agent's system prompt and tools, and whatever the chat
+/// template puts ahead of them). The message-open marker is the first chat
+/// marker the prompt repeats (a BOS token appears only once); a user
+/// message is one whose role, the token after the marker, reads "user".
+fn stable_prefix(prompt: &[u32], is_special: impl Fn(u32) -> bool, token_bytes: impl Fn(u32) -> Vec<u8>) -> Option<usize> {
+    let open = prompt.iter().copied().filter(|&t| is_special(t)).find(|&t| prompt.iter().filter(|&&u| u == t).count() > 1)?;
+    let at = (0..prompt.len().saturating_sub(1)).find(|&i| prompt[i] == open && token_bytes(prompt[i + 1]).trim_ascii() == b"user")?;
+    (at > 0).then_some(at)
 }
 
 pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receiver<Job>, metrics: Arc<Metrics>, store: Arc<Mutex<PromptStore>>) {
@@ -208,8 +178,9 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
     let prefix_cache = std::env::var("FT_PREFIX_CACHE").map_or(true, |v| v != "0");
     let mut cache: Vec<SlotCache> = (0..max_batch).map(|_| SlotCache { hist: Vec::new(), snaps: Vec::new(), used: 0 }).collect();
     let mut clock = 0u64;
-    // self-warming: the last prompt seen per prompt_cache_key
-    let mut last_prompt: std::collections::HashMap<String, (u64, Vec<u32>)> = std::collections::HashMap::new();
+    // self-warming: stable prefixes seen (hash -> when), to save a prefix
+    // on its second sighting when the client names no cache key
+    let mut seen: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     loop {
         // admit
         loop {
@@ -259,26 +230,11 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
             c.used = clock;
             // the persistent prompt store, when it holds a longer prefix
             let mut imported = false;
-            let mut key_state = "-";
             let mut reuse = "none";
             if prefix_cache {
                 let mut st = store.lock().unwrap();
-                // the named entry first, else any stored prefix
-                let named = match job.cache_key.as_deref().map(|k| (k, st.named(k, &job.prompt))) {
-                    Some((_, Ok(hit))) => {
-                        key_state = if hit.is_some() { "found" } else { "missing" };
-                        hit
-                    }
-                    Some((k, Err(()))) => {
-                        eprintln!("ft-serve: prompt cache {k:?}: stale (the prompt no longer starts with it)");
-                        metrics.store_stale.fetch_add(1, Relaxed);
-                        key_state = "stale";
-                        None
-                    }
-                    None => None,
-                };
-                let named_i = named.map(|(i, _)| i);
-                if let Some((i, len)) = named.or_else(|| st.best(&job.prompt)).filter(|&(_, l)| l > resume) {
+                // any stored prefix, matched by its tokens
+                if let Some((i, len)) = st.best(&job.prompt).filter(|&(_, l)| l > resume) {
                     let t0 = Instant::now();
                     match st.blob(i).map(|b| engine.import_state(slot, &b)) {
                         Ok(Some(n)) if n == len => {
@@ -289,7 +245,7 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
                             }
                             resume = len;
                             imported = true;
-                            reuse = if named_i == Some(i) { "named" } else { "stored" };
+                            reuse = "stored";
                             metrics.store_hits.fetch_add(1, Relaxed);
                             metrics.store_tokens.fetch_add(len as u64, Relaxed);
                             eprintln!("ft-serve: prompt cache hit: {len} tokens loaded in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
@@ -320,25 +276,24 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
                     c.snaps.retain(|s| s.0 <= resume);
                 }
             }
-            // self-warming: what this agent's turns share is its stable prefix
+            // self-warming: save the stable prefix (the system prompt and
+            // tools) under the hash of its tokens, so the next conversation
+            // with the same prefix finds it; a changed prompt is a new hash.
+            // A client naming a prompt_cache_key marks it worth saving at
+            // once, else on its second sighting (not every one-off prompt).
             let mut checkpoint = None;
             if prefix_cache && job.store.is_none() {
-                if let Some(k) = &job.cache_key {
-                    if let Some((_, prev)) = last_prompt.get(k) {
-                        // a longer stable prefix also replaces an entry that
-                        // still matches: one saved after a prompt change
-                        // stops where the old prompt diverged
-                        if let Some(at) = warm_point(prev, &job.prompt, resume, |t| codec.is_special(t)) {
-                            checkpoint = Some((at, k.clone()));
+                if let Some(at) = stable_prefix(&job.prompt, |t| codec.is_special(t), |t| codec.token_bytes(t)).filter(|&at| at >= AUTO_WARM_MIN && at > resume) {
+                    let h = fnv(&job.prompt[..at]);
+                    let seen_before = seen.insert(h, clock).is_some();
+                    if seen.len() > AUTO_WARM_SEEN {
+                        if let Some(old) = seen.iter().min_by_key(|(_, &t)| t).map(|(&k, _)| k) {
+                            seen.remove(&old);
                         }
                     }
-                    if last_prompt.len() >= AUTO_WARM_KEYS && !last_prompt.contains_key(k) {
-                        // forget the least recently seen key
-                        if let Some(old) = last_prompt.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| k.clone()) {
-                            last_prompt.remove(&old);
-                        }
+                    if (job.cache_key.is_some() || seen_before) && store.lock().unwrap().find(&job.prompt[..at]).is_none() {
+                        checkpoint = Some((at, job.cache_key.clone().unwrap_or_else(|| format!("{h:016x}"))));
                     }
-                    last_prompt.insert(k.clone(), (clock, job.prompt.clone()));
                 }
             }
             metrics.prompt_tokens.fetch_add(job.prompt.len() as u64, Relaxed);
@@ -359,7 +314,7 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
                 stop: job.stop,
                 holdback,
                 tx: job.tx,
-                key: job.cache_key.map(|k| format!("{k}({key_state})")),
+                key: job.cache_key,
                 reuse: if job.store.is_some() { "warmup" } else { reuse },
                 store: job.store,
                 cached: resume,
@@ -554,75 +509,77 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
 mod warm_tests {
     use super::*;
 
-    // 0 opens a message, 1 closes one; other ids are text
+    // 0 opens a message, 1 closes one, 2 is BOS; 3..=5 are roles
     const OPEN: u32 = 0;
     const CLOSE: u32 = 1;
+    const BOS: u32 = 2;
+    const SYSTEM: u32 = 3;
+    const USER: u32 = 4;
+    const ASSISTANT: u32 = 5;
     fn special(t: u32) -> bool {
-        t <= CLOSE
+        t <= BOS
+    }
+    fn bytes(t: u32) -> Vec<u8> {
+        match t {
+            SYSTEM => b"system".to_vec(),
+            USER => b"user".to_vec(),
+            ASSISTANT => b"assistant".to_vec(),
+            _ => format!(" w{t}").into_bytes(),
+        }
     }
     fn text(n: usize, seed: u32) -> Vec<u32> {
         (0..n as u32).map(|i| 10 + (i * 7 + seed) % 1000).collect()
     }
-    fn msg(body: Vec<u32>) -> Vec<u32> {
-        let mut m = vec![OPEN];
-        m.extend(body);
-        m.push(CLOSE);
-        m
+    fn msg(p: &mut Vec<u32>, role: u32, body: &[u32]) {
+        p.extend([OPEN, role]);
+        p.extend_from_slice(body);
+        p.push(CLOSE);
     }
+    /// a template preamble message, the system prompt, then alternating turns
     fn chat(system: &[u32], turns: &[Vec<u32>]) -> Vec<u32> {
-        let mut p = msg(system.to_vec());
-        for t in turns {
-            p.extend(msg(t.clone()));
+        let mut p = Vec::new();
+        msg(&mut p, SYSTEM, &text(9, 77));
+        msg(&mut p, SYSTEM, system);
+        for (i, t) in turns.iter().enumerate() {
+            msg(&mut p, if i % 2 == 0 { USER } else { ASSISTANT }, t);
         }
-        p.push(OPEN); // reply header
+        p.extend([OPEN, ASSISTANT]); // reply header
         p
     }
 
     #[test]
-    fn a_new_conversation_saves_up_to_its_first_message() {
+    fn the_stable_prefix_ends_at_the_first_user_message() {
         let sys = text(3000, 1);
-        let prev = chat(&sys, &[text(40, 2), text(200, 3), text(30, 4)]);
         let first = chat(&sys, &[text(20, 5)]);
-        assert_eq!(warm_point(&prev, &first, 0, special), Some(sys.len() + 2));
+        let later = chat(&sys, &[text(20, 5), text(300, 6), text(25, 7)]);
+        let other = chat(&sys, &[text(40, 8)]);
+        let at = 12 + sys.len() + 3;
+        assert_eq!(first[at + 1], USER);
+        assert_eq!(stable_prefix(&first, special, bytes), Some(at));
+        // every turn of every conversation shares it, and so its hash
+        assert_eq!(stable_prefix(&later, special, bytes), Some(at));
+        assert_eq!(fnv(&first[..at]), fnv(&other[..at]));
     }
 
     #[test]
-    fn a_short_entry_left_by_a_prompt_change_is_extended() {
-        let sys = text(3000, 1);
-        let prev = chat(&sys, &[text(40, 2)]);
-        let first = chat(&sys, &[text(20, 5)]);
-        // an entry saved where an older system prompt diverged
-        assert_eq!(warm_point(&prev, &first, 1800, special), Some(sys.len() + 2));
-        // a full entry is left alone
-        assert_eq!(warm_point(&prev, &first, sys.len() + 2, special), None);
+    fn a_bos_token_is_not_the_message_marker() {
+        let sys = text(100, 1);
+        let mut p = vec![BOS];
+        p.extend(chat(&sys, &[text(20, 5)]));
+        assert_eq!(stable_prefix(&p, special, bytes), Some(1 + 12 + sys.len() + 3));
     }
 
     #[test]
-    fn a_changed_system_prompt_saves_what_still_matches() {
-        let old = text(3000, 1);
-        let mut new = old.clone();
-        new.splice(2000..2000, text(50, 9)); // a tool added
-        let prev = chat(&old, &[text(40, 2)]);
-        let first = chat(&new, &[text(20, 5)]);
-        assert_eq!(warm_point(&prev, &first, 0, special), Some(2001 - AUTO_WARM_MARGIN));
-    }
-
-    #[test]
-    fn the_next_turn_of_one_conversation_saves_nothing() {
-        let sys = text(3000, 1);
-        let t1 = chat(&sys, &[text(20, 5)]);
-        let t2 = chat(&sys, &[text(20, 5), text(300, 6), text(25, 7)]);
-        assert_eq!(warm_point(&t1, &t2, 0, special), None);
-    }
-
-    #[test]
-    fn a_rewritten_history_saves_nothing() {
-        let sys = text(3000, 1);
-        let turns: Vec<_> = (0..6).map(|i| text(100, 20 + i)).collect();
-        let prev = chat(&sys, &turns);
-        let mut compacted = turns.clone();
-        compacted[3] = text(50, 99);
-        let next = chat(&sys, &compacted);
-        assert_eq!(warm_point(&prev, &next, 0, special), None);
+    fn a_prompt_without_a_user_message_or_system_prompt_has_none() {
+        assert_eq!(stable_prefix(&text(50, 1), special, bytes), None);
+        let mut p = Vec::new();
+        msg(&mut p, SYSTEM, &text(50, 1));
+        p.extend([OPEN, ASSISTANT]);
+        assert_eq!(stable_prefix(&p, special, bytes), None);
+        // a user message first: nothing ahead of it to save
+        let mut p = Vec::new();
+        msg(&mut p, USER, &text(50, 1));
+        p.extend([OPEN, ASSISTANT]);
+        assert_eq!(stable_prefix(&p, special, bytes), None);
     }
 }

@@ -27,9 +27,11 @@
 //!     system prompt; per-turn sections follow). {"prompt": "<raw text>"}
 //!     caches a raw prefix instead.
 //!   GET /v1/cache lists entries; DELETE /v1/cache/<name> removes one.
-//!   Chat requests may name their entry ("prompt_cache_key": "<agent id>"):
-//!   it is tried first (and reported stale if the prompt moved on), then
-//!   any stored prefix of the prompt.
+//!   A chat request loads the longest stored prefix of its prompt, matched
+//!   by tokens. It saves its own system message (prompt + tools) under the
+//!   hash of those tokens: at once when it names "prompt_cache_key" (kaman
+//!   sends the agent id, which then labels the entry), else the second time
+//!   the same prefix is seen.
 
 mod chat;
 mod engine;

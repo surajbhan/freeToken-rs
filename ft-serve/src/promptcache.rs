@@ -5,12 +5,13 @@
 //!
 //! An entry is created explicitly (POST /v1/cache): the server prefills the
 //! prefix without generating and stores the slot's state.
-//! It is also created by self-warming: a chat request naming a
-//! `prompt_cache_key` stores the prefix it shares with that key's previous
-//! prompt (the agent's stable part), so agents are cached from their second
-//! turn without an explicit warm-up. Entries are
-//! matched by tokens, so a changed system prompt never hits a stale entry;
-//! the name (e.g. an agent id) is a label for listing / deleting / replacing.
+//! It is also created by self-warming: a chat request saves its stable
+//! prefix (everything before its first message after the system one) under
+//! the hash of its tokens, at once when it names a `prompt_cache_key`, else
+//! the second time that prefix is seen. Entries are found by their tokens,
+//! so a changed system prompt is simply a new entry, never a stale one; the
+//! name (an agent id, or the hash) labels it for listing / deleting /
+//! replacing.
 //!
 //! File `<hash>.ftpc`: "FTPC" u32 version | u64 model tag | u32 name len |
 //! name | u32 n tokens | tokens (u32) | u64 blob len | engine blob.
@@ -138,23 +139,6 @@ impl PromptStore {
             .filter(|(_, e)| e.tokens.len() < prompt.len() && prompt.starts_with(&e.tokens))
             .map(|(i, e)| (i, e.tokens.len()))
             .max_by_key(|&(_, l)| l)
-    }
-
-    /// The entry stored under `name`, when `prompt` still starts with it
-    /// (leaving >= 1 token to prefill). `Err(())`: there is one, but the
-    /// prompt has moved on from it (the agent was edited and not re-warmed).
-    pub fn named(&self, name: &str, prompt: &[u32]) -> Result<Option<(usize, usize)>, ()> {
-        match self.entries.iter().position(|e| e.name == name) {
-            None => Ok(None),
-            Some(i) => {
-                let e = &self.entries[i];
-                if e.tokens.len() < prompt.len() && prompt.starts_with(&e.tokens) {
-                    Ok(Some((i, e.tokens.len())))
-                } else {
-                    Err(())
-                }
-            }
-        }
     }
 
     /// Exact entry for these tokens.
