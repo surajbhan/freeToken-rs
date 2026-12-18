@@ -30,6 +30,8 @@ type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 /// No flash-attention shared-memory reservation on Metal (see `fa_launch`).
 pub const FA256_SMEM: usize = 0;
 
+/// partial sums of the split-k GEMMs (slices x tokens x rows floats)
+const SPLITK_BYTES: usize = 64 << 20;
 const STAGE_BYTES: usize = 96 << 20;
 /// rows per threadgroup / threads of the mv_* GEMV kernels (MV_R * MV_NSG)
 
@@ -72,9 +74,16 @@ pub struct Dev {
     mmx: bool,
     /// small-batch GEMM kernels up to this many tokens (FT_MMD)
     mmd: usize,
-    /// split-k for few-tile long-k GEMMs (FT_SPLITK=1; atomic adds make the
-    /// results run-to-run nondeterministic, for ~2% prefill)
+    /// deterministic split-k for few-tile long-k GEMMs (FT_SPLITK=0
+    /// disables): slices store partial sums in `pk`, a reduce adds them in
+    /// order. `sk_tg`: threadgroups to aim for (FT_SPLITK_TG)
     splitk: bool,
+    sk_tg: usize,
+    pk: u64,
+    pk_floats: usize,
+    /// next free float in `pk` inside a par window (concurrent split-k
+    /// GEMMs there need separate partial buffers)
+    pk_off: Cell<usize>,
     /// FT_KPROF=1: run every dispatch alone and total its GPU time per kernel
     kprof: Option<RefCell<HashMap<String, (u64, f64, usize)>>>,
     ktag: RefCell<String>,
@@ -141,7 +150,11 @@ impl Dev {
             par: Cell::new(0),
             mmx: std::env::var("FT_MMX").map_or(true, |v| v != "0"),
             mmd: std::env::var("FT_MMD").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
-            splitk: std::env::var("FT_SPLITK").map_or(false, |v| v == "1"),
+            splitk: std::env::var("FT_SPLITK").map_or(true, |v| v != "0"),
+            sk_tg: envn("FT_SPLITK_TG", 320),
+            pk: 0,
+            pk_floats: SPLITK_BYTES / 4,
+            pk_off: Cell::new(0),
             mv_rows: mv_r * mv_nsg,
             mv_threads: 32 * mv_nsg as u32,
             ktag: RefCell::new(String::new()),
@@ -151,6 +164,9 @@ impl Dev {
         };
         d.stage_gpu = d.alloc(STAGE_BYTES)?;
         d.stage = d.cpu_of(d.stage_gpu, STAGE_BYTES)? as *mut u8;
+        if d.splitk {
+            d.pk = d.alloc(SPLITK_BYTES)?;
+        }
         Ok(d)
     }
 
@@ -325,6 +341,9 @@ impl Dev {
     /// Open a window of mutually independent dispatches (no barriers between
     /// them); par_end orders everything after it.
     pub fn par_begin(&self) {
+        if self.par.get() == 0 {
+            self.pk_off.set(0);
+        }
         self.par.set(self.par.get() + 1);
     }
 
@@ -485,6 +504,47 @@ impl Dev {
                 &[A::P(w.p), A::P(x), A::I(ldx as i32), A::P(y), A::I(ldy as i32), A::I(w.k as i32), A::I(w.rows as i32), A::I(n as i32), A::I(accumulate as i32)],
             );
         }
+        // few 64x64 output tiles over a long k (router, hyper-connection and
+        // gate projections: a few hundred rows): one threadgroup per tile
+        // would walk all of k alone, so slices of k go to separate
+        // threadgroups and a reduce adds them in order
+        if n > 16 && x % 16 == 0 && ldx % 4 == 0 && self.splitk && w.k >= 1024 {
+            let tiles = w.rows.div_ceil(64) * n.div_ceil(64);
+            let nch = w.k / 64;
+            if tiles < 160 {
+                let mut ks = (self.sk_tg / tiles).clamp(1, nch / 2);
+                let off = if self.par.get() > 0 { self.pk_off.get() } else { 0 };
+                while ks > 1 && off + ks * n * w.rows > self.pk_floats {
+                    ks /= 2;
+                }
+                if ks > 1 {
+                    let per = nch.div_ceil(ks);
+                    let ks = nch.div_ceil(per);
+                    if self.par.get() > 0 {
+                        self.pk_off.set(off + ks * n * w.rows);
+                    }
+                    let pk = self.pk + 4 * off as u64;
+                    self.launch(
+                        &format!("mmsk_{sfx}"),
+                        (w.rows.div_ceil(64) as u32, n.div_ceil(64) as u32, ks as u32),
+                        128,
+                        &[A::P(w.p), A::P(x), A::I(ldx as i32), A::P(pk), A::I(w.k as i32), A::I(w.rows as i32), A::I(n as i32), A::I(per as i32)],
+                    )?;
+                    if self.par.get() > 0 {
+                        // inside a par window the slices must still precede the reduce
+                        if let Some((_, enc)) = self.cur.borrow().as_ref() {
+                            enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                        }
+                    }
+                    return self.launch(
+                        "splitk_reduce",
+                        (w.rows.div_ceil(256) as u32, n as u32, 1),
+                        256,
+                        &[A::P(pk), A::P(y), A::I(ldy as i32), A::I(w.rows as i32), A::I(n as i32), A::I(ks as i32), A::I(accumulate as i32)],
+                    );
+                }
+            }
+        }
         if n > 64 && x % 16 == 0 && ldx % 4 == 0 && self.mmx {
             return self.launch(
                 &format!("mmx_{sfx}"),
@@ -495,22 +555,9 @@ impl Dev {
         }
         if n >= self.sg_min && (w.rows >= 1024 || n > 16) && x % 16 == 0 && ldx % 4 == 0 {
             let tt = if n > 16 { 64 } else { 8 };
-            // few output tiles over a long k: split k across grid z (atomic
-            // adds into a zeroed / accumulated Y)
-            let tiles = w.rows.div_ceil(64) * n.div_ceil(tt);
-            let ks = if tiles < 160 && w.k >= 2048 && self.splitk { (160 / tiles).clamp(1, w.k / 1024) } else { 1 };
-            if ks > 1 && !accumulate {
-                self.launch("zero_rows", (n as u32, w.rows.div_ceil(256).min(8) as u32, 1), 256, &[A::P(y), A::I(ldy as i32), A::I(w.rows as i32)])?;
-                if self.par.get() > 0 {
-                    // inside a par window the zeroing must still precede the adds
-                    if let Some((_, enc)) = self.cur.borrow().as_ref() {
-                        enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-                    }
-                }
-            }
             return self.launch(
                 &format!("mms{tt}_{sfx}"),
-                (w.rows.div_ceil(64) as u32, n.div_ceil(tt) as u32, ks as u32),
+                (w.rows.div_ceil(64) as u32, n.div_ceil(tt) as u32, 1),
                 128,
                 &[A::P(w.p), A::P(x), A::I(ldx as i32), A::P(y), A::I(ldy as i32), A::I(w.k as i32), A::I(w.rows as i32), A::I(n as i32), A::I(accumulate as i32)],
             );

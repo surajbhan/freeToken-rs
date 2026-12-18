@@ -170,7 +170,7 @@ fn stable_prefix(prompt: &[u32], is_special: impl Fn(u32) -> bool, token_bytes: 
     (at > 0).then_some(at)
 }
 
-pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receiver<Job>, metrics: Arc<Metrics>, store: Arc<Mutex<PromptStore>>) {
+pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receiver<Job>, metrics: Arc<Metrics>, store: Arc<Mutex<PromptStore>>, busy_chunk: usize) {
     let max_batch = engine.max_batch();
     let max_seq = engine.max_seq();
     let mut free: Vec<usize> = (0..max_batch).rev().collect();
@@ -327,7 +327,10 @@ pub fn run(mut engine: Box<dyn Engine>, codec: Arc<dyn Codec>, rx: mpsc::Receive
         metrics.active.store(seqs.len() as u64, Relaxed);
 
         // build the step
-        let mut budget = engine.max_chunk().max(1);
+        // big prefill steps run faster per token, but stall every sequence
+        // that is decoding for their duration: smaller ones while any is
+        let decoding = seqs.iter().any(|s| s.cursor >= s.prompt.len());
+        let mut budget = if decoding { engine.max_chunk().min(busy_chunk) } else { engine.max_chunk() }.max(1);
         let mut owners = Vec::new();
         let mut work: Vec<SeqWork> = Vec::new();
         for (i, s) in seqs.iter_mut().enumerate() {

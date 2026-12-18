@@ -10,7 +10,8 @@
 //!
 //! Configuration: `key=value` args or FT_<KEY> env vars (args win):
 //!   model=/models/x.gguf  port=8000  host=0.0.0.0  batch=8  ctx=8192
-//!   chunk=64 (prefill tokens per step; 512 with metal)  threads=<cores>  name=<served id>
+//!   chunk=64 (prefill tokens per step; 2048 with metal)  busy_chunk=512 (the
+//!   same while other sequences are decoding)  threads=<cores>  name=<served id>
 //!   think=0 (default for enable_thinking)  api_key=<bearer token>
 //!   max_tokens=2048 (default completion budget)
 //!   prompt_cache_dir=~/.cache/ft-serve/prompts (none: RAM only)
@@ -580,8 +581,11 @@ fn main() -> anyhow::Result<()> {
     let batch: usize = opt_or("batch", 8);
     let ctx: usize = opt_or("ctx", 8192);
     // prefill tokens per step: larger on Metal, where prompt GEMMs need
-    // wide batches (a step stalls decoding sequences for its duration)
-    let chunk: usize = opt_or("chunk", if cfg!(feature = "metal") { 512 } else { 64 });
+    // wide batches. A step stalls the sequences that are decoding for its
+    // duration, so while any is, a step prefills at most busy_chunk tokens
+    // (on the M4 Pro an 8k-token prompt: 483 tok/s at 512, 658 at 2048)
+    let chunk: usize = opt_or("chunk", if cfg!(feature = "metal") { 2048 } else { 64 });
+    let busy_chunk: usize = opt_or("busy_chunk", chunk.min(512));
     let name = opt("name").unwrap_or_else(|| {
         std::path::Path::new(&path).file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string()
     });
@@ -636,7 +640,7 @@ fn main() -> anyhow::Result<()> {
         let (codec, metrics, store) = (codec.clone(), metrics.clone(), store.clone());
         std::thread::Builder::new()
             .name("ft-engine".into())
-            .spawn(move || scheduler::run(engine, codec, jrx, metrics, store))?;
+            .spawn(move || scheduler::run(engine, codec, jrx, metrics, store, busy_chunk))?;
     }
     let app = Arc::new(App {
         jobs: std::sync::Mutex::new(jtx),

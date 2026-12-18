@@ -789,6 +789,50 @@ SGD_KERNEL(mms64_q6k, DQ6K64, 64)
 SGD_KERNEL(mms64_bf16, DBF1664, 64)
 SGD_KERNEL(mms64_f32, DF3264, 64)
 
+// Deterministic split-k for few-tile GEMMs over a long k (a few rows, or a
+// few tokens): grid (ceil(rows/64), ceil(n/64), ks); slice z multiplies the
+// 64-chunks [z*per, (z+1)*per) and stores its plain partial sums at
+// P[z][t][row]; splitk_reduce adds the slices in order (no atomics).
+struct MmkArgs {
+    wptr_t W;
+    device const float* X;
+    int ldx;
+    device float* P;
+    int k, rows, n, per;
+};
+#define SGK_KERNEL(NAME, Q)                                                                        \
+    kernel void NAME(constant MmkArgs& a [[buffer(0)]], TG_ARGS) {                                 \
+        threadgroup uchar smem[SG_SMEM(64)] __attribute__((aligned(16)));                          \
+        threadgroup int xs[64];                                                                    \
+        const int t0 = int(bid.y) * 64;                                                            \
+        if (int(tid) < 64) xs[tid] = t0 + int(tid) < a.n ? t0 + int(tid) : -1;                     \
+        SYNC;                                                                                      \
+        device float* P = a.P + (ulong)bid.z * (ulong)a.n * (ulong)a.rows;                         \
+        sg_body<Q, 64>(a.W, a.k, a.rows, int(bid.x) * SG_R, a.X, a.ldx, xs, P, a.rows, xs, 0, smem, \
+                       tid, sg, lane, int(bid.z) * a.per, int(bid.z + 1) * a.per);                 \
+    }
+SGK_KERNEL(mmsk_q4k, DQ4K64)
+SGK_KERNEL(mmsk_q6k, DQ6K64)
+SGK_KERNEL(mmsk_bf16, DBF1664)
+SGK_KERNEL(mmsk_f32, DF3264)
+
+struct SkrArgs {
+    device const float* P;
+    device float* Y;
+    int ldy, rows, n, ks, beta;
+};
+// Y[t][row] (+)= sum over z of P[z][t][row], z in order; grid (ceil(rows/256), n)
+kernel void splitk_reduce(constant SkrArgs& a [[buffer(0)]], TG_ARGS) {
+    const int row = int(bid.x) * 256 + int(tid), t = int(bid.y);
+    if (row >= a.rows || t >= a.n) return;
+    const ulong st = (ulong)a.n * (ulong)a.rows;
+    device const float* p = a.P + (ulong)t * a.rows + row;
+    float s = 0.f;
+    for (int z = 0; z < a.ks; z++) s += p[z * st];
+    device float* y = a.Y + (ulong)t * a.ldy + row;
+    *y = a.beta ? *y + s : s;
+}
+
 // Small-batch GEMM (decode steps, n <= 16; bf16 / f32): a threadgroup owns R rows and
 // 8 tokens (grid y: token blocks); its 4 simdgroups split k into contiguous
 // runs. Each simdgroup dequantizes its own 32-wide k chunks into a private
